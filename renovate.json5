@@ -67,6 +67,11 @@
       "minimumGroupSize": 2,
     },
     {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["nixos/nix"],
+      "enabled": true,
+    },
+    {
       "matchDatasources": ["custom.debian-chromium"],
       "matchPackageNames": ["chromium"],
       "enabled": true,
