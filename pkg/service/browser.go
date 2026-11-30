@@ -1073,17 +1073,10 @@ func waitForReady(browserCtx context.Context, cfg config.BrowserConfig, url stri
 	}
 
 	// Receives the outcome of the first message on the channel: nil means the page is ready to capture.
-	renderDone := make(chan error, 1)
-	var renderDoneOnce sync.Once
+	signal := newRenderSignal()
 	chromedp.ListenTarget(browserCtx, func(ev any) {
 		if e, ok := ev.(*runtime.EventBindingCalled); ok && e.Name == "__grafanaImageRendererMessageChannel" {
-			renderDoneOnce.Do(func() {
-				if failure := parseRenderMessage(e.Payload); failure != nil {
-					renderDone <- failure
-					return
-				}
-				renderDone <- nil
-			})
+			signal.handle(e.Payload)
 		}
 	})
 
@@ -1120,7 +1113,7 @@ func waitForReady(browserCtx context.Context, cfg config.BrowserConfig, url stri
 			case <-readinessTimeout:
 				span.SetStatus(codes.Error, ErrBrowserReadinessTimeout.Error())
 				return ErrBrowserReadinessTimeout
-			case err := <-renderDone:
+			case err := <-signal.outcome():
 				if err != nil {
 					span.SetStatus(codes.Error, err.Error())
 					span.RecordError(err)

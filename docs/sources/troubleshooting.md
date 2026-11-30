@@ -212,6 +212,7 @@ This is done by waiting for all of the following to complete or time out:
 When Grafana can't load the page, for example because the dashboard doesn't exist or the user isn't allowed to view it, it tells the service so instead of waiting for the page to become ready.
 The service then responds with `424 Failed Dependency` and the reason in the response body, such as `Dashboard not found`, instead of an image of the error page.
 This requires a Grafana version that sends the reason, and the `reportRenderBinding` feature toggle enabled.
+When the service checks readiness by polling instead, because the toggle is off or the request sets `forcePollingMode=true`, it ignores the reason and captures the error page as usual.
 
 Messages that the service doesn't understand, or that carry no failure reason, are treated as "the page is ready", and the page is captured as usual.
 
