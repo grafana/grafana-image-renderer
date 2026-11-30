@@ -1072,12 +1072,11 @@ func waitForReady(browserCtx context.Context, cfg config.BrowserConfig, url stri
 		})
 	}
 
-	renderDone := make(chan struct{})
-	var renderDoneOnce sync.Once
+	// Receives the outcome of the first message on the channel: nil means the page is ready to capture.
+	signal := newRenderSignal()
 	chromedp.ListenTarget(browserCtx, func(ev any) {
 		if e, ok := ev.(*runtime.EventBindingCalled); ok && e.Name == "__grafanaImageRendererMessageChannel" {
-			// Closing emits a signal to the main thread that the render is complete.
-			renderDoneOnce.Do(func() { close(renderDone) })
+			signal.handle(e.Payload)
 		}
 	})
 
@@ -1114,7 +1113,12 @@ func waitForReady(browserCtx context.Context, cfg config.BrowserConfig, url stri
 			case <-readinessTimeout:
 				span.SetStatus(codes.Error, ErrBrowserReadinessTimeout.Error())
 				return ErrBrowserReadinessTimeout
-			case <-renderDone:
+			case err := <-signal.outcome():
+				if err != nil {
+					span.SetStatus(codes.Error, err.Error())
+					span.RecordError(err)
+					return err
+				}
 				span.AddEvent("render complete via binding", trace.WithAttributes(
 					attribute.Float64("elapsed_seconds", time.Since(start).Seconds()),
 				))
