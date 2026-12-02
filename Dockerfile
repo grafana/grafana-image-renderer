@@ -44,7 +44,11 @@ RUN apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # This is so the browser can write file names that contain non-ASCII characters.
 RUN echo "en_US.UTF-8 UTF-8" > /etc/locale.gen && locale-gen en_US.UTF-8
-RUN fc-cache -fr
+# Fontconfig only trusts its cache if the font directories' modification times match it to the nanosecond.
+# Image layers only store whole seconds, so we round the times down first. Otherwise, every new browser profile scans all fonts again.
+# The marker file makes each directory part of this layer: a directory whose modification time alone changed would not be.
+RUN find /usr/share/fonts /usr/local/share/fonts -type d -exec sh -c 'for dir; do : > "$dir/.fontcache-mtime"; touch -d "@$(stat -c %Y "$dir")" "$dir"; done' sh {} + && \
+  fc-cache -fr
 RUN update-ca-certificates --fresh
 
 RUN useradd --create-home --system --uid 65532 --user-group nonroot
