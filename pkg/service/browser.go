@@ -92,6 +92,8 @@ var (
 type BrowserService struct {
 	cfg       config.BrowserConfig
 	processes *ProcessStatService
+	// pool keeps browsers running between renders. It is nil unless browser reuse is enabled.
+	pool *browserPool
 
 	// log is the base logger for the service.
 	log *slog.Logger
@@ -101,10 +103,21 @@ type BrowserService struct {
 //
 // The options are not validated on creation, rather on request.
 func NewBrowserService(cfg config.BrowserConfig, processStatService *ProcessStatService) *BrowserService {
-	return &BrowserService{
+	s := &BrowserService{
 		cfg:       cfg,
 		processes: processStatService,
 		log:       slog.With("service", "browser"),
+	}
+	if cfg.Reuse.Enabled {
+		s.pool = newBrowserPool(s, cfg.Reuse)
+	}
+	return s
+}
+
+// Close stops any browsers kept running between renders. Renders in flight on those browsers are aborted.
+func (s *BrowserService) Close() {
+	if s.pool != nil {
+		s.pool.close()
 	}
 }
 
@@ -269,20 +282,11 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 	}
 	span.AddEvent("options applied")
 
-	chromiumCwd, err := os.MkdirTemp("", "")
+	browserCtx, release, err := s.newTab(ctx, cfg, url)
 	if err != nil {
-		return nil, "text/plain", fmt.Errorf("failed to create temporary directory for browser CWD: %w", err)
+		return nil, "text/plain", err
 	}
-	defer func() { _ = os.RemoveAll(chromiumCwd) }()
-
-	allocatorOptions, err := s.createAllocatorOptions(ctx, cfg, url, chromiumCwd)
-	if err != nil {
-		return nil, "text/plain", fmt.Errorf("failed to create allocator options: %w", err)
-	}
-	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
-	defer cancelAllocator()
-	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log))
-	defer cancelBrowser()
+	defer release()
 	span.AddEvent("browser allocated")
 
 	s.handleNetworkEvents(browserCtx)
@@ -296,9 +300,14 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 
 	fileChan := make(chan []byte, 1) // buffered: we don't want the browser to stick around while we try to export this value.
 	actions := []chromedp.Action{
-		observingAction("trackProcess", trackProcess(browserCtx, s.processes)),
 		observingAction("network.Enable", network.Enable()), // required by waitForReady
-		observingAction("fetch.Enable", fetch.Enable()),     // required by handleNetworkEvents
+	}
+	if span.IsRecording() {
+		// Intercepting requests lets handleNetworkEvents propagate the trace to every request the page makes.
+		// It pauses each request until we have answered it, which costs time and CPU, so we only do it when the trace is recorded.
+		actions = append(actions, observingAction("fetch.Enable", fetch.Enable()))
+	}
+	actions = append(actions,
 		observingAction("SetTimezoneOverride", emulation.SetTimezoneOverride(cfg.TimeZone.String())),
 		observingAction("SetPageScaleFactor", emulation.SetPageScaleFactor(requestConfig.PageScaleFactor)),
 		observingAction("EmulateViewport", chromedp.EmulateViewport(int64(requestConfig.MinWidth), int64(requestConfig.MinHeight), orientation, chromedp.EmulateScale(requestConfig.PageScaleFactor))),
@@ -312,10 +321,8 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 		observingAction("waitForReady", waitForReady(browserCtx, cfg, url)),
 		observingAction("printer.prepare", printer.prepare(cfg, url)),
 		observingAction("printer.action", printer.action(fileChan, cfg, url)),
-	}
+	)
 	span.AddEvent("actions created")
-	MetricBrowserInstancesActive.Inc()
-	defer MetricBrowserInstancesActive.Dec()
 	if err := chromedp.Run(browserCtx, actions...); err != nil {
 		return nil, "text/plain", fmt.Errorf("failed to run browser: %w", err)
 	}
@@ -329,6 +336,56 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 		span.AddEvent("no data received from printer")
 		return nil, "text/plain", fmt.Errorf("failed to render: no data received after browser quit")
 	}
+}
+
+// newTab opens a new browser tab to render the given URL in.
+// The tab lives in a browser context of its own (like an incognito window), so it shares no cookies, storage, or caches with other renders.
+//
+// If browser reuse is enabled, the tab is opened on a browser that is kept running between renders.
+// Otherwise, a new browser is launched for this tab alone, and it is stopped again on release.
+//
+// The caller must call the returned release function once it is done with the tab.
+func (s *BrowserService) newTab(ctx context.Context, cfg config.BrowserConfig, url string) (context.Context, func(), error) {
+	if s.pool != nil {
+		tabCtx, release, err := s.pool.newTab(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to open tab on reused browser: %w", err)
+		}
+		return tabCtx, release, nil
+	}
+
+	chromiumCwd, err := os.MkdirTemp("", "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create temporary directory for browser CWD: %w", err)
+	}
+	allocatorOptions, err := s.createAllocatorOptions(ctx, cfg, url, chromiumCwd)
+	if err != nil {
+		_ = os.RemoveAll(chromiumCwd)
+		return nil, nil, fmt.Errorf("failed to create allocator options: %w", err)
+	}
+	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
+	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log))
+	MetricBrowserInstancesActive.Inc()
+	stopBrowser := func() {
+		cancelBrowser()
+		cancelAllocator()
+		_ = os.RemoveAll(chromiumCwd)
+		MetricBrowserInstancesActive.Dec()
+	}
+
+	// Launch the browser, so we can open a tab in a new browser context on it.
+	if err := chromedp.Run(browserCtx, observingAction("trackProcess", trackProcess(browserCtx, s.processes))); err != nil {
+		stopBrowser()
+		return nil, nil, fmt.Errorf("failed to start browser: %w", err)
+	}
+
+	// We don't render in the browser's initial tab: the default browser context stores cookies on disk, and initialising that store takes seconds on a fresh profile.
+	// A new browser context keeps everything in memory instead.
+	tabCtx, cancelTab := chromedp.NewContext(browserCtx, chromedp.WithNewBrowserContext())
+	return tabCtx, func() {
+		cancelTab()
+		stopBrowser()
+	}, nil
 }
 
 // RenderCSV visits a web page and downloads the CSV inside.
@@ -448,6 +505,8 @@ func (s *BrowserService) createAllocatorOptions(ctx context.Context, cfg config.
 
 	opts := chromedp.DefaultExecAllocatorOptions[:]
 	opts = append(opts, chromedp.NoFirstRun, chromedp.NoDefaultBrowserCheck)
+	// Otherwise, every browser launch checks for and downloads component updates from Google, costing CPU, bandwidth, and time.
+	opts = append(opts, chromedp.Flag("disable-component-update", true))
 	if !cfg.GPU {
 		opts = append(opts, chromedp.DisableGPU)
 	}

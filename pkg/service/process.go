@@ -2,9 +2,10 @@ package service
 
 import (
 	"context"
-	"errors"
 	"log/slog"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/grafana/grafana-image-renderer/pkg/config"
@@ -54,6 +55,12 @@ var (
 	})
 )
 
+func init() {
+	// Otherwise, the boot time is read from /proc/stat again for every process, every time we sample the process table.
+	// It cannot change while we run.
+	process.EnableBootTimeCache(true)
+}
+
 const (
 	kibibyte = 1024
 	mibibyte = 1024 * kibibyte
@@ -71,7 +78,20 @@ type ProcessStatService struct {
 	// It is a slow-moving average of all values tracked.
 	PeakMemory int64
 
+	// trackedMu guards tracked and sampling.
+	trackedMu sync.Mutex
+	// tracked are the processes currently being sampled.
+	tracked []*trackedProcess
+	// sampling is true while the sampler goroutine runs. It stops itself once nothing is tracked.
+	sampling bool
+
 	log *slog.Logger
+}
+
+type trackedProcess struct {
+	ctx        context.Context
+	pid        int32
+	peakMemory atomic.Int64
 }
 
 func NewProcessStatService(cfg config.RateLimitConfig) *ProcessStatService {
@@ -81,69 +101,145 @@ func NewProcessStatService(cfg config.RateLimitConfig) *ProcessStatService {
 	}
 }
 
-// TrackProcess starts a new goroutine to keep track of the process.
+// TrackProcess keeps track of the process' memory usage until it exits or the context is done.
 //
 // We need to track all child-processes alongside the main PID we're given.
+// All tracked processes are sampled together by a single goroutine, which takes one snapshot of the process table per interval.
+// Walking the process table separately for each tracked process (and each of its children) is very expensive on Linux, as every walk reads all of /proc.
 func (p *ProcessStatService) TrackProcess(ctx context.Context, pid int32) {
-	go func() {
-		logger := p.log.With("pid", pid)
+	p.trackedMu.Lock()
+	defer p.trackedMu.Unlock()
 
-		proc, err := process.NewProcessWithContext(ctx, pid)
-		if errors.Is(err, context.Canceled) {
-			return
-		} else if err != nil {
-			logger.Warn("failed to find process to track", "err", err)
-			return
-		}
-
-		var peakMemory int64
-		defer func() {
-			// We only do the lock once per process. This reduces contention significantly.
-			p.mu.Lock()
-			defer p.mu.Unlock()
-
-			if p.PeakMemory == 0 {
-				p.PeakMemory = peakMemory
-			} else {
-				p.PeakMemory = (p.PeakMemory*(p.cfg.TrackerDecay-1) + peakMemory) / p.cfg.TrackerDecay
-			}
-			p.MaxMemory = max(p.MaxMemory, peakMemory)
-
-			MetricProcessMaxMemory.Set(float64(p.MaxMemory))
-			MetricProcessPeakMemoryAverage.Set(float64(p.PeakMemory))
-			MetricProcessPeakMemoryInstant.Observe(float64(peakMemory))
-		}()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(p.cfg.TrackerInterval):
-			}
-
-			if running, _ := proc.IsRunningWithContext(ctx); !running {
-				return
-			}
-
-			peakMemory = max(peakMemory, recursiveMemory(ctx, proc))
-		}
-	}()
+	p.tracked = append(p.tracked, &trackedProcess{ctx: ctx, pid: pid})
+	if !p.sampling {
+		p.sampling = true
+		go p.sample()
+	}
 }
 
-// recursiveMemory calculates the total memory used by a process and all its children.
+// sample runs until there are no more tracked processes.
+func (p *ProcessStatService) sample() {
+	ticker := time.NewTicker(p.cfg.TrackerInterval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		p.trackedMu.Lock()
+		if len(p.tracked) == 0 {
+			p.sampling = false
+			p.trackedMu.Unlock()
+			return
+		}
+		tracked := slices.Clone(p.tracked)
+		p.trackedMu.Unlock()
+
+		tree, err := snapshotProcessTree(context.Background())
+		if err != nil {
+			p.log.Warn("failed to list processes", "err", err)
+		}
+
+		var finished []*trackedProcess
+		for _, t := range tracked {
+			if t.ctx.Err() != nil || err != nil || !tree.exists(t.pid) {
+				finished = append(finished, t)
+				continue
+			}
+			if mem := tree.memory(t.pid); mem > t.peakMemory.Load() {
+				t.peakMemory.Store(mem)
+			}
+		}
+		if len(finished) == 0 {
+			continue
+		}
+
+		p.trackedMu.Lock()
+		p.tracked = slices.DeleteFunc(p.tracked, func(t *trackedProcess) bool {
+			return slices.Contains(finished, t)
+		})
+		p.trackedMu.Unlock()
+		for _, t := range finished {
+			p.record(t.peakMemory.Load())
+		}
+	}
+}
+
+// record stores the peak memory of a process that is no longer tracked.
+func (p *ProcessStatService) record(peakMemory int64) {
+	if peakMemory <= 0 {
+		// The process was never sampled, e.g. because it exited before the first interval. We have nothing to say about it.
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.PeakMemory == 0 {
+		p.PeakMemory = peakMemory
+	} else {
+		p.PeakMemory = (p.PeakMemory*(p.cfg.TrackerDecay-1) + peakMemory) / p.cfg.TrackerDecay
+	}
+	p.MaxMemory = max(p.MaxMemory, peakMemory)
+
+	MetricProcessMaxMemory.Set(float64(p.MaxMemory))
+	MetricProcessPeakMemoryAverage.Set(float64(p.PeakMemory))
+	MetricProcessPeakMemoryInstant.Observe(float64(peakMemory))
+}
+
+// processTree is a point-in-time view of the parent-child relationships of all processes on the system.
+type processTree struct {
+	ctx      context.Context
+	procs    map[int32]*process.Process
+	children map[int32][]int32
+}
+
+func snapshotProcessTree(ctx context.Context) (processTree, error) {
+	// We don't use process.ProcessesWithContext: it does several existence checks per process, which we don't need.
+	pids, err := process.PidsWithContext(ctx)
+	if err != nil {
+		return processTree{}, err
+	}
+
+	tree := processTree{
+		ctx:      ctx,
+		procs:    make(map[int32]*process.Process, len(pids)),
+		children: make(map[int32][]int32, len(pids)),
+	}
+	for _, pid := range pids {
+		proc := &process.Process{Pid: pid}
+		ppid, err := proc.PpidWithContext(ctx)
+		if err != nil {
+			// The process likely exited while we were listing. Skip it.
+			continue
+		}
+		tree.procs[proc.Pid] = proc
+		tree.children[ppid] = append(tree.children[ppid], proc.Pid)
+	}
+	return tree, nil
+}
+
+func (t processTree) exists(pid int32) bool {
+	_, ok := t.procs[pid]
+	return ok
+}
+
+// memory calculates the total memory used by a process and all its children.
 // This is a best-effort function and may return partial results if processes exit while being queried, or are inaccessible to the current process.
 // We don't return any errors, and silently will just return a bad value if this is the case. This is good _enough_ for our use case.
-func recursiveMemory(ctx context.Context, proc *process.Process) int64 {
-	mem, err := proc.MemoryInfoWithContext(ctx)
+func (t processTree) memory(pid int32) int64 {
+	proc, ok := t.procs[pid]
+	if !ok {
+		return 0
+	}
+	mem, err := proc.MemoryInfoWithContext(t.ctx)
 	if err != nil {
 		return 0
 	}
 
 	sum := int64(mem.RSS)
-	// We don't care about errors here. If we get no children, we'll just move on.
-	children, _ := proc.ChildrenWithContext(ctx)
-	for _, child := range children {
-		sum += recursiveMemory(ctx, child)
+	for _, child := range t.children[pid] {
+		if child == pid { // PID 0 may be listed as its own parent.
+			continue
+		}
+		sum += t.memory(child)
 	}
 	return sum
 }
