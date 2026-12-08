@@ -90,6 +90,7 @@ func run(ctx context.Context, c *cli.Command) error {
 	}
 	processStatService := service.NewProcessStatService(cfg.rateLimit)
 	browser := service.NewBrowserService(cfg.browser, processStatService)
+	defer browser.Close()
 	versions := service.NewVersionService()
 	metrics := metrics.NewRegistry()
 	handler, err := api.NewHandler(metrics, cfg.server, cfg.api, cfg.rateLimit, processStatService, browser, versions)

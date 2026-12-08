@@ -35,6 +35,7 @@ func NewRegistry() *prometheus.Registry {
 		service.MetricBrowserRequestSize,
 		service.MetricBrowserInstancesActive,
 		service.MetricBrowserReadinessMode,
+		service.MetricBrowserReuseRetired,
 		service.MetricProcessMaxMemory,
 		service.MetricProcessPeakMemoryAverage,
 		service.MetricProcessPeakMemoryInstant,

@@ -415,6 +415,21 @@ type BrowserConfig struct {
 	// RequestConfigOverrides contains pre-parsed request configurations for specific URL regex patterns.
 	// Each override contains a precompiled regex and its associated RequestConfig.
 	RequestConfigOverrides []RequestConfigOverride
+	// Reuse configures keeping browsers running between renders.
+	Reuse BrowserReuseConfig
+}
+
+// BrowserReuseConfig configures keeping a browser running between renders, rather than launching a new one for every render.
+// Every render still gets its own browser context (like an incognito window), so cookies, storage, and caches are never shared between renders.
+type BrowserReuseConfig struct {
+	// Enabled makes renders share a long-lived browser process.
+	Enabled bool
+	// MaxRenders is how many renders a browser may serve before it is replaced by a new one.
+	// This bounds the impact of memory leaks and other long-lived state in the browser.
+	MaxRenders int
+	// IdleTimeout is how long a browser may sit without any renders before it is stopped.
+	// If <= 0, idle browsers are kept running.
+	IdleTimeout time.Duration
 }
 
 // RequestConfigOverride pairs a precompiled regex pattern with its RequestConfig.
@@ -749,6 +764,29 @@ func BrowserFlags() []cli.Flag {
 			Usage:   "Forces the renderer to poll for scenes' query running count variable to detect when rendering is done, rather than use an event-based approach even when that is available. [config: browser.force-polling-mode]",
 			Sources: FromConfig("browser.force-polling-mode", "BROWSER_FORCE_POLLING_MODE"),
 		},
+		&cli.BoolFlag{
+			Name:    "browser.reuse.enabled",
+			Usage:   "Keep a browser running between renders instead of launching one per render. Every render still gets its own isolated browser context (like an incognito window). This greatly reduces CPU usage and latency under load, but means renders share a browser process. CSV renders always use a new browser. [config: browser.reuse.enabled]",
+			Sources: FromConfig("browser.reuse.enabled", "BROWSER_REUSE_ENABLED"),
+		},
+		&cli.IntFlag{
+			Name:    "browser.reuse.max-renders",
+			Usage:   "How many renders a reused browser may serve before it is replaced by a new one. Must be at least 1. [config: browser.reuse.max-renders]",
+			Value:   100,
+			Sources: FromConfig("browser.reuse.max-renders", "BROWSER_REUSE_MAX_RENDERS"),
+			Validator: func(i int) error {
+				if i < 1 {
+					return fmt.Errorf("browser reuse max-renders must be at least 1 (got %d)", i)
+				}
+				return nil
+			},
+		},
+		&cli.DurationFlag{
+			Name:    "browser.reuse.idle-timeout",
+			Usage:   "How long a reused browser may sit idle before it is stopped. If <= 0, idle browsers are kept running. [config: browser.reuse.idle-timeout]",
+			Value:   time.Minute,
+			Sources: FromConfig("browser.reuse.idle-timeout", "BROWSER_REUSE_IDLE_TIMEOUT"),
+		},
 	}
 }
 
@@ -840,6 +878,11 @@ func BrowserConfigFromCommand(c *cli.Command) (BrowserConfig, error) {
 
 		DefaultRequestConfig:   defaultRequestConfig,
 		RequestConfigOverrides: requestConfigOverrides,
+		Reuse: BrowserReuseConfig{
+			Enabled:     c.Bool("browser.reuse.enabled"),
+			MaxRenders:  c.Int("browser.reuse.max-renders"),
+			IdleTimeout: c.Duration("browser.reuse.idle-timeout"),
+		},
 	}, nil
 }
 

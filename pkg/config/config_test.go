@@ -877,3 +877,50 @@ func TestParseOverrideFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowserReuseConfig(t *testing.T) {
+	parse := func(t *testing.T, args ...string) (BrowserReuseConfig, error) {
+		t.Helper()
+
+		var reuse BrowserReuseConfig
+		cmd := &cli.Command{
+			Flags: BrowserFlags(),
+			Action: func(_ context.Context, c *cli.Command) error {
+				browserConfig, err := BrowserConfigFromCommand(c)
+				reuse = browserConfig.Reuse
+				return err
+			},
+			Reader:    nopReader{},
+			Writer:    nopWriter{},
+			ErrWriter: nopWriter{},
+		}
+		err := cmd.Run(t.Context(), append([]string{""}, args...))
+		return reuse, err
+	}
+
+	t.Run("disabled by default", func(t *testing.T) {
+		reuse, err := parse(t)
+		require.NoError(t, err)
+		assert.Equal(t, BrowserReuseConfig{Enabled: false, MaxRenders: 100, IdleTimeout: time.Minute}, reuse)
+	})
+
+	t.Run("from flags", func(t *testing.T) {
+		reuse, err := parse(t, "--browser.reuse.enabled", "--browser.reuse.max-renders=5", "--browser.reuse.idle-timeout=0s")
+		require.NoError(t, err)
+		assert.Equal(t, BrowserReuseConfig{Enabled: true, MaxRenders: 5, IdleTimeout: 0}, reuse)
+	})
+
+	t.Run("from env vars", func(t *testing.T) {
+		t.Setenv("BROWSER_REUSE_ENABLED", "true")
+		t.Setenv("BROWSER_REUSE_MAX_RENDERS", "50")
+		t.Setenv("BROWSER_REUSE_IDLE_TIMEOUT", "30s")
+		reuse, err := parse(t)
+		require.NoError(t, err)
+		assert.Equal(t, BrowserReuseConfig{Enabled: true, MaxRenders: 50, IdleTimeout: 30 * time.Second}, reuse)
+	})
+
+	t.Run("max-renders must be positive", func(t *testing.T) {
+		_, err := parse(t, "--browser.reuse.max-renders=0")
+		require.Error(t, err)
+	})
+}

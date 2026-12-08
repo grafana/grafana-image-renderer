@@ -150,6 +150,31 @@ To use new Linux namespaces for each rendering request, isolating the entire bro
 
 This functionality requires Linux and various capabilities and AppArmor profiles to be set up.
 
+## Reduce CPU usage and render time under load
+
+By default, the service launches a new browser for every render, and stops it once the render is done.
+Launching a browser costs significant CPU time and adds latency to every render.
+If you render many images, such as scheduled reports or alert images, this often dominates the work the service does.
+
+To keep a browser running between renders, use the `--browser.reuse.enabled` option.
+Every render still happens in a browser context of its own, similar to an incognito window, which is thrown away once the render is done.
+Renders never share cookies, storage, or caches.
+They only share the browser process.
+CSV renders always use a new browser.
+
+The following options control how long a browser is reused:
+
+- `--browser.reuse.max-renders`: How many renders a browser serves before the service replaces it with a new one, 100 by default.
+- `--browser.reuse.idle-timeout`: How long a browser may sit without renders before the service stops it, 1 minute by default.
+
+The service also replaces a browser that crashes.
+
+{{< admonition type="note" >}}
+With browser reuse enabled, the service doesn't measure the memory a single render uses.
+The rate limiter then estimates each render to use the amount set by the `--rate-limit.min-memory-per-browser` option.
+Consider raising that option, or set a maximum number of concurrent renders with the `--rate-limit.max-limit` option.
+{{< /admonition >}}
+
 ## Change the default browser time zone
 
 {{< admonition type="note" >}}
