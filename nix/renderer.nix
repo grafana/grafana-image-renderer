@@ -1,6 +1,6 @@
 { pkgs }:
 
-pkgs.buildGo126Module {
+pkgs.buildGo127Module {
   pname = "grafana-image-renderer";
   version = "5.0.0";
 
