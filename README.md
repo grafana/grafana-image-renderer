@@ -63,6 +63,8 @@ Open a PR, merge it, and create a new GitHub release. You're done!
 
 Renovate updates the `go` directive and the pinned Alpine builder image together once the matching Go 1.x image is published. It runs `go mod tidy` and includes any resulting changes in the same PR.
 
+For Go toolchain or dependency updates, [refresh the Nix vendor hash](nix/README.md#update-the-go-builder) in the same PR.
+
 **Note**: On minor updates, golangci-lint might break. Also update the CI action to use the latest version, once that is available with support for the new minor.
 
 ## Updating Debian

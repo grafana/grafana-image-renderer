@@ -6,7 +6,7 @@ pkgs.buildGo127Module {
 
   src = pkgs.lib.cleanSource ../.;
 
-  vendorHash = "sha256-HF/BdLJ1SMr6kgIC0VcqeVUkAyWRlgiC7wrF12NywVo=";
+  vendorHash = "sha256-TWMgh/KLTs+eORSXZjaRIP15auZnaLgKgK4OKYkDQB0=";
   env.CGO_ENABLED = 0;
   subPackages = [ "." ];
   flags = [ "-buildvcs=false" ];

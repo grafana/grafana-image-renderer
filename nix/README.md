@@ -77,4 +77,12 @@ When a Renovate pin catches up, selection automatically returns to Nixpkgs. Rese
 
 ## Update the Go builder
 
-Keep the Go builder in [renderer.nix](renderer.nix) aligned with `go.mod`. After Go dependency changes, use `pkgs.lib.fakeHash` for `vendorHash`, build once, and replace it with the hash reported by Nix.
+Keep the Go builder in [renderer.nix](renderer.nix) aligned with `go.mod`. When a PR updates Go or its dependencies, calculate `vendorHash` from the repository root using the updated files:
+
+```sh
+work=$(mktemp -d) &&
+  GOTOOLCHAIN="go$(awk '$1 == "go" {print $2}' go.mod)" go mod vendor -o "$work/vendor" &&
+  nix hash path --type sha256 "$work/vendor"
+```
+
+If the printed hash differs, update `vendorHash` in the same PR. This hashes the vendored file tree and requires no image build.
