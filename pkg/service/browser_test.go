@@ -1,13 +1,52 @@
 package service
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
 	"github.com/grafana/grafana-image-renderer/pkg/config"
+	"github.com/grafana/grafana-image-renderer/pkg/traces"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
+
+type recordingExecutor struct {
+	method string
+	params any
+}
+
+func (e *recordingExecutor) Execute(_ context.Context, method string, params, _ any) error {
+	e.method, e.params = method, params
+	return nil
+}
+
+func TestSetCookieSpanOmitsRenderKey(t *testing.T) {
+	t.Parallel()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	ctx := traces.WithTracerProvider(t.Context(), provider)
+	executor := &recordingExecutor{}
+	const key = "synthetic-render-key"
+	cookie := network.SetCookie("renderKey", key).WithDomain("grafana.example")
+	require.NoError(t, setCookies([]*network.SetCookieParams{cookie}).Do(cdp.WithExecutor(ctx, executor)))
+	require.Equal(t, network.CommandSetCookie, executor.method)
+	require.Equal(t, cookie, executor.params)
+	require.Equal(t, key, cookie.Value)
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	span := spans[0] // The cookie span ends before its parent.
+	require.Equal(t, "setCookie", span.Name())
+	require.Contains(t, span.Attributes(), attribute.String("name", cookie.Name))
+	require.NotContains(t, fmt.Sprint(span.Attributes(), span.Events(), span.Status()), key)
+}
 
 func TestShouldTrackReadinessNetworkRequest(t *testing.T) {
 	t.Parallel()

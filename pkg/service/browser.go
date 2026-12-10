@@ -281,7 +281,7 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 	}
 	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer cancelAllocator()
-	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log))
+	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cfg.Cookies))
 	defer cancelBrowser()
 	span.AddEvent("browser allocated")
 
@@ -367,7 +367,8 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 	}
 	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer cancelAllocator()
-	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log))
+	cookies := []*network.SetCookieParams{{Name: "renderKey", Value: renderKey, Domain: domain}}
+	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cookies))
 	defer cancelBrowser()
 	span.AddEvent("browser allocated")
 
@@ -384,13 +385,7 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 		observingAction("trackProcess", trackProcess(browserCtx, s.processes)),
 		observingAction("network.Enable", network.Enable()),
 		observingAction("setHeaders", setHeaders(browserCtx, headers)),
-		observingAction("setCookies", setCookies([]*network.SetCookieParams{
-			{
-				Name:   "renderKey",
-				Value:  renderKey,
-				Domain: domain,
-			},
-		})),
+		observingAction("setCookies", setCookies(cookies)),
 		observingAction("SetDownloadBehavior", browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorAllow).WithDownloadPath(chromiumDownloadDir)),
 		observingAction("Navigate", chromedp.Navigate(url)),
 	}
@@ -599,23 +594,27 @@ func (s *BrowserService) handleNetworkEvents(browserCtx context.Context) {
 	})
 }
 
-func browserLoggers(ctx context.Context, log *slog.Logger) chromedp.ContextOption {
+func browserLoggers(ctx context.Context, log *slog.Logger, cookies []*network.SetCookieParams) chromedp.ContextOption {
 	return chromedp.WithBrowserOption(
-		chromedp.WithBrowserLogf(func(s string, a ...any) {
-			if log.Enabled(ctx, slog.LevelInfo) { // defer the Sprintf if possible
-				log.InfoContext(ctx, "browser called logf", "message", fmt.Sprintf(s, a...))
-			}
-		}),
-		chromedp.WithBrowserDebugf(func(s string, a ...any) {
-			if log.Enabled(ctx, slog.LevelDebug) { // defer the Sprintf if possible
-				log.DebugContext(ctx, "browser called debugf", "message", fmt.Sprintf(s, a...))
-			}
-		}),
-		chromedp.WithBrowserErrorf(func(s string, a ...any) {
-			// Assume that errors are always logged; this is fair in a production env.
-			log.ErrorContext(ctx, "browser called errorf", "message", fmt.Sprintf(s, a...))
-		}),
+		chromedp.WithBrowserLogf(browserLogCallback(ctx, log, slog.LevelInfo, "browser called logf", cookies)),
+		chromedp.WithBrowserDebugf(browserLogCallback(ctx, log, slog.LevelDebug, "browser called debugf", cookies)),
+		chromedp.WithBrowserErrorf(browserLogCallback(ctx, log, slog.LevelError, "browser called errorf", cookies)),
 	)
+}
+
+func browserLogCallback(ctx context.Context, log *slog.Logger, level slog.Level, message string, cookies []*network.SetCookieParams) func(string, ...any) {
+	return func(format string, args ...any) {
+		if !log.Enabled(ctx, level) {
+			return
+		}
+		text := fmt.Sprintf(format, args...)
+		for _, cookie := range cookies {
+			if cookie != nil && cookie.Name == "renderKey" && cookie.Value != "" {
+				text = strings.ReplaceAll(text, cookie.Value, "[REDACTED]")
+			}
+		}
+		log.Log(ctx, level, message, "message", text)
+	}
 }
 
 var (
