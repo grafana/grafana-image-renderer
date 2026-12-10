@@ -3,7 +3,9 @@ package middleware
 import (
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +24,7 @@ func RequestLogger(apiConfig config.APIConfig, h http.Handler) http.Handler {
 			slog.InfoContext(r.Context(), "request complete",
 				"method", r.Method,
 				"mux_pattern", r.Pattern,
-				"uri", r.URL,
+				"uri", requestURLForLog(r.URL),
 				"status", lw.statusCode,
 				"status_text", http.StatusText(lw.statusCode),
 				"duration", time.Since(start),
@@ -30,6 +32,28 @@ func RequestLogger(apiConfig config.APIConfig, h http.Handler) http.Handler {
 		}()
 		h.ServeHTTP(lw, r)
 	})
+}
+
+// requestURLForLog preserves query parameters while masking every renderKey value.
+func requestURLForLog(u *url.URL) *url.URL {
+	redacted := *u
+	if u.RawQuery == "" {
+		return &redacted
+	}
+
+	parts := strings.Split(u.RawQuery, "&")
+	for i, part := range parts {
+		rawKey, _, hasValue := strings.Cut(part, "=")
+		if !hasValue {
+			continue
+		}
+		key, err := url.QueryUnescape(rawKey)
+		if err == nil && key == "renderKey" {
+			parts[i] = rawKey + "=%5BREDACTED%5D"
+		}
+	}
+	redacted.RawQuery = strings.Join(parts, "&")
+	return &redacted
 }
 
 type loggingResponseWriter struct {
