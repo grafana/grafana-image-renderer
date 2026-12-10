@@ -20,6 +20,12 @@ image-nix: | $(OUT_DIR)
 	docker load --input "$(OUT_DIR)/nix/$(NIX_SYSTEM)/image.tar.gz"
 	docker tag grafana-image-renderer:nix "$(NIX_IMAGE)"
 
+.PHONY: update-nix-vendor-hash
+update-nix-vendor-hash: | $(OUT_DIR)
+	GOTOOLCHAIN="go$$(awk '$$1 == "go" {print $$2}' go.mod)" go mod vendor -o "$(OUT_DIR)/vendor"
+	hash=$$(nix hash path --type sha256 "$(OUT_DIR)/vendor") && \
+		VENDOR_HASH="$$hash" perl -pi -e 's/^(\s*vendorHash = ")[^"]+"/$$1$$ENV{VENDOR_HASH}"/' nix/renderer.nix
+
 .PHONY: test
 test:
 	go test ./... -timeout=60s
