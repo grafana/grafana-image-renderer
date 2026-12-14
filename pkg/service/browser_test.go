@@ -3,10 +3,16 @@ package service
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/runtime"
+	"github.com/grafana/chromedp"
 	"github.com/grafana/grafana-image-renderer/pkg/config"
 	"github.com/grafana/grafana-image-renderer/pkg/traces"
 	"github.com/stretchr/testify/assert"
@@ -46,6 +52,102 @@ func TestSetCookieSpanOmitsRenderKey(t *testing.T) {
 	require.Equal(t, "setCookie", span.Name())
 	require.Contains(t, span.Attributes(), attribute.String("name", cookie.Name))
 	require.NotContains(t, fmt.Sprint(span.Attributes(), span.Events(), span.Status()), key)
+}
+
+type readinessExecutor struct {
+	evaluate func(*runtime.EvaluateParams)
+}
+
+func (e readinessExecutor) Execute(_ context.Context, method string, params, result any) error {
+	if method != runtime.CommandEvaluate {
+		return fmt.Errorf("unexpected CDP command: %s", method)
+	}
+	e.evaluate(params.(*runtime.EvaluateParams))
+	result.(*runtime.EvaluateReturns).Result = &runtime.RemoteObject{Type: runtime.TypeBoolean, Value: []byte("true")}
+	return nil
+}
+
+func TestWaitForReadyPublishesActualDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		contextTimeout         time.Duration
+		expectedDeadlineOffset time.Duration
+		expectedError          error
+	}{
+		{name: "request override", expectedDeadlineOffset: 10 * time.Second, expectedError: ErrBrowserReadinessTimeout},
+		{name: "earlier context deadline", contextTimeout: 5 * time.Second, expectedDeadlineOffset: 5 * time.Second, expectedError: context.DeadlineExceeded},
+		{name: "later context deadline", contextTimeout: 30 * time.Second, expectedDeadlineOffset: 10 * time.Second, expectedError: ErrBrowserReadinessTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancelBrowser := chromedp.NewContext(t.Context())
+				defer cancelBrowser()
+				cfg := config.BrowserConfig{
+					DefaultRequestConfig: config.RequestConfig{ReadinessTimeout: time.Minute},
+					RequestConfigOverrides: []config.RequestConfigOverride{{
+						Pattern: regexp.MustCompile(`^https://grafana\.example/`),
+						Config:  config.RequestConfig{ReadinessTimeout: 10 * time.Second},
+					}},
+				}
+				action := waitForReady(ctx, cfg, "https://grafana.example/d/report")
+				time.Sleep(20 * time.Second)
+				start := time.Now()
+				deadline := start.Add(tc.expectedDeadlineOffset)
+				if tc.contextTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.contextTimeout)
+					defer cancel()
+				}
+				executor := readinessExecutor{evaluate: func(params *runtime.EvaluateParams) {
+					time.Sleep(2 * time.Second)
+					assert.Contains(t, params.Expression, "window.__grafanaImageRendererReadinessDeadline")
+					assert.Contains(t, params.Expression, strconv.FormatInt(deadline.UnixMilli(), 10))
+					assert.Contains(t, params.Expression, "grafana-image-renderer-readiness-deadline")
+				}}
+				err := action.Do(cdp.WithExecutor(ctx, executor))
+				assert.ErrorIs(t, err, tc.expectedError)
+				assert.Equal(t, deadline, time.Now())
+			})
+		})
+	}
+}
+
+func TestWaitForReadyDoesNotPublishDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		timeout      time.Duration
+		forcePolling bool
+	}{
+		{name: "forced polling", timeout: time.Second, forcePolling: true},
+		{name: "unbounded zero timeout"},
+		{name: "unbounded negative timeout", timeout: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancelBrowser := chromedp.NewContext(t.Context())
+				defer cancelBrowser()
+				ctx, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				cfg := config.BrowserConfig{DefaultRequestConfig: config.RequestConfig{
+					ReadinessTimeout:                tc.timeout,
+					ForcePollingMode:                tc.forcePolling,
+					ReadinessIterationInterval:      time.Millisecond,
+					ReadinessDisableNetworkWait:     true,
+					ReadinessDisableQueryWait:       true,
+					ReadinessDisableDOMHashCodeWait: true,
+				}}
+				executor := readinessExecutor{evaluate: func(params *runtime.EvaluateParams) {
+					assert.Equal(t, `!!window.__grafanaRenderBindingSupported`, params.Expression)
+				}}
+				err := waitForReady(ctx, cfg, "https://grafana.example/d/report").Do(cdp.WithExecutor(ctx, executor))
+				if tc.forcePolling {
+					assert.NoError(t, err)
+				} else {
+					assert.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+			})
+		})
+	}
 }
 
 func TestShouldTrackReadinessNetworkRequest(t *testing.T) {

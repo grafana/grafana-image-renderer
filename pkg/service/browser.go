@@ -1095,9 +1095,28 @@ func waitForReady(browserCtx context.Context, cfg config.BrowserConfig, url stri
 			readinessTimeout = time.After(requestConfig.ReadinessTimeout)
 		}
 
+		bindingExpression := `!!window.__grafanaRenderBindingSupported`
+		if requestConfig.ReadinessTimeout > 0 && !requestConfig.ForcePollingMode {
+			deadline := start.Add(requestConfig.ReadinessTimeout)
+			if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+				deadline = contextDeadline
+			}
+			// Publishing the deadline is advisory and must not change binding selection if it fails.
+			bindingExpression = fmt.Sprintf(`(() => {
+				const supportsBinding = !!window.__grafanaRenderBindingSupported;
+				if (supportsBinding) {
+					try {
+						window.__grafanaImageRendererReadinessDeadline = %d;
+						window.dispatchEvent(new Event('grafana-image-renderer-readiness-deadline'));
+					} catch {}
+				}
+				return supportsBinding;
+			})()`, deadline.UnixMilli())
+		}
+
 		var supportsBinding = false // default to legacy polling
 		// Set in core Grafana
-		if err := chromedp.Evaluate(`!!window.__grafanaRenderBindingSupported`, &supportsBinding).Do(ctx); err != nil {
+		if err := chromedp.Evaluate(bindingExpression, &supportsBinding).Do(ctx); err != nil {
 			span.RecordError(err)
 		}
 
