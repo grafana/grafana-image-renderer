@@ -37,6 +37,12 @@ $ IMAGE=tag-here go test ./tests/acceptance/... -count=1 # run acceptance tests
 When you are ready to make a release, tag it in Git (`git tag vX.Y.Z`; remember the `v` prefix), then push it.
 GitHub Actions deals with the build and deployment.
 
+## GHCR cleanup
+
+The scheduled **GHCR Clean-up** workflow removes eligible development images and build attestations after two weeks.
+To preview a one-time purge, run the workflow manually with `purge` and `dry_run` enabled.
+Review the job log, then run it again with `purge` enabled and `dry_run` disabled to delete eligible versions using a one-second cutoff.
+
 ## Updating Chromium
 
 One of the quick ways you can check the latest version available is by going to [https://packages.debian.org/trixie/chromium](https://packages.debian.org/trixie/chromium) (change `trixie` for the codename of the current Debian version we use in the `Dockerfile`, as of writing `13`).
