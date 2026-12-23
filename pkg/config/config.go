@@ -107,6 +107,8 @@ func (l LogLevel) ToSlog() (slog.Leveler, error) {
 type APIConfig struct {
 	// DefaultEncoding is the encoding to use when the 'encoding' query parameter is not specified. One of: "pdf", "png".
 	DefaultEncoding string
+	// ForwardHeaders lists the incoming headers eligible for domain-scoped forwarding.
+	ForwardHeaders []string
 
 	// APISilenceRequestLogPath allows silencing the HTTP request logs for a certain path. It requires a direct match.
 	APISilenceRequestLogPath []string
@@ -126,6 +128,11 @@ func APIFlags() []cli.Flag {
 
 				return nil
 			},
+		},
+		&cli.StringSliceFlag{
+			Name:    "api.forward-header",
+			Usage:   "Incoming header names to forward to the hostname selected by the render request's domain parameter. May be repeated. [config: api.forward-header]",
+			Sources: FromConfig("api.forward-header", "API_FORWARD_HEADERS"),
 		},
 		&cli.StringSliceFlag{
 			Name:    "api.silence-request-log-path",
@@ -155,6 +162,7 @@ func APIFlags() []cli.Flag {
 func APIConfigFromCommand(c *cli.Command) (APIConfig, error) {
 	return APIConfig{
 		DefaultEncoding:          c.String("api.default-encoding"),
+		ForwardHeaders:           c.StringSlice("api.forward-header"),
 		APISilenceRequestLogPath: c.StringSlice("api.silence-request-log-path"),
 	}, nil
 }
@@ -410,11 +418,18 @@ type BrowserConfig struct {
 	// Headers are set on every request the browser makes, not only to a specific domain.
 	// This is useful to pass around trace IDs and similar, but should be avoided for sensitive data (e.g. authentication).
 	Headers network.Headers // DeepClone: can't just be copied (is a map)
+	// ForwardedHeaders applies only to HTTP(S) requests to its hostname.
+	ForwardedHeaders DomainHeaders
 	// DefaultRequestConfig contains default settings for handling rendering requests. Overrides for specific URL patterns can be configured separately.
 	DefaultRequestConfig RequestConfig
 	// RequestConfigOverrides contains pre-parsed request configurations for specific URL regex patterns.
 	// Each override contains a precompiled regex and its associated RequestConfig.
 	RequestConfigOverrides []RequestConfigOverride
+}
+
+type DomainHeaders struct {
+	Hostname string
+	Values   map[string]string
 }
 
 // RequestConfigOverride pairs a precompiled regex pattern with its RequestConfig.
@@ -478,6 +493,7 @@ func (c BrowserConfig) DeepClone() BrowserConfig {
 		cpy.Cookies[i] = &cloned
 	}
 	cpy.Headers = network.Headers(maps.Clone(c.Headers))
+	cpy.ForwardedHeaders.Values = maps.Clone(c.ForwardedHeaders.Values)
 	cpy.RequestConfigOverrides = slices.Clone(c.RequestConfigOverrides)
 	return cpy
 }

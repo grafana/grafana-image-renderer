@@ -162,6 +162,15 @@ You can specify multiple tokens and have a unique key per Grafana instance.
 By default, the token used is `-`.
 In Grafana, set this to match one of the tokens with the `[rendering] renderer_token` (`GF_RENDERING_RENDERER_TOKEN`) configuration setting.
 
+### Forward request headers
+
+To forward incoming headers on `/render` and `/render/csv`, set `--api.forward-header` for each header name or set `API_FORWARD_HEADERS` to a comma-separated list.
+The YAML or JSON configuration key is `api.forward-header` and takes a list of names. The list is empty by default.
+
+Set the `domain` query parameter to a hostname or IP address to enable forwarding for an individual render.
+The renderer uses the first value of each configured header and sends it only when the request hostname matches `domain` and the scheme and port match the original render URL, including after redirects.
+Hostname matching ignores letter case and a trailing dot. The port comes from the render URL, with `80` for HTTP and `443` for HTTPS when omitted.
+
 ## Monitor the image renderer
 
 You can monitor the service using Prometheus or [Grafana Mimir](https://grafana.com/oss/mimir) for metrics and any OpenTelemetry-compatible tracing backend for traces, such as [Grafana Tempo](https://grafana.com/oss/tempo).
