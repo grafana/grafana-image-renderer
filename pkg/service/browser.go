@@ -229,7 +229,8 @@ func normalizeHostname(hostname string) string {
 	if strings.ContainsFunc(ascii, func(r rune) bool { return r <= ' ' || r == '\x7f' }) {
 		return ""
 	}
-	return strings.TrimSuffix(ascii, ".")
+	// DNS search suffixes can apply to names without a trailing dot.
+	return ascii
 }
 
 // WithViewport sets the view of the browser: this is the size used by the actual webpage, not the browser window.

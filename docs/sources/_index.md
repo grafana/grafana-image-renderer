@@ -170,7 +170,7 @@ The YAML or JSON configuration key is `api.forward-header` and takes a list of n
 Set the `domain` query parameter to a hostname or IP address to enable forwarding for an individual render.
 For each header forwarded through this option, the renderer uses the first value from the render request.
 The destination hostname must match `domain`, and the scheme and port must match the original render URL. These checks also apply after redirects.
-Hostname matching compares internationalized names in their ASCII form and ignores letter case and a trailing dot.
+Hostname matching compares internationalized names in their ASCII form and ignores letter case. A trailing dot is part of the match.
 The port comes from the render URL, with `80` for HTTP and `443` for HTTPS when omitted.
 
 The renderer sends an incoming `Accept-Language` header and any headers set through `browser.header` on every browser request, regardless of which names you configure for forwarding.

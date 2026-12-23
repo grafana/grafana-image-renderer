@@ -26,15 +26,19 @@ func TestForwardedHeadersRequireMatchingHostnameSchemeAndPort(t *testing.T) {
 	}{
 		{
 			name: "domain supplies hostname and render URL supplies port", domain: "Grafana.Example.:3000",
-			renderURL: "https://frontend.example:08443/dashboard", requestURL: "https://grafana.example:8443/panel", wantForwarded: true,
+			renderURL: "https://frontend.example:08443/dashboard", requestURL: "https://grafana.example.:8443/panel", wantForwarded: true,
+		},
+		{
+			name: "trailing dot changes hostname match", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "https://grafana.example./panel",
 		},
 		{
 			name: "equivalent IPv6 literals", domain: "2001:0db8::1",
 			renderURL: "http://[2001:0db8::1]:3000/dashboard", requestURL: "http://[2001:db8::1]:3000/panel", wantForwarded: true,
 		},
 		{
-			name: "Unicode domain matches ASCII request hostname", domain: "BÜCHER.Example。",
-			renderURL: "https://bücher.example/dashboard", requestURL: "https://xn--bcher-kva.example/panel", wantForwarded: true,
+			name: "Unicode domain matches ASCII request hostname with trailing dot", domain: "BÜCHER.Example。",
+			renderURL: "https://bücher.example./dashboard", requestURL: "https://xn--bcher-kva.example./panel", wantForwarded: true,
 		},
 		{
 			name: "ASCII domain matches Unicode request hostname", domain: "test_host.xn--bcher-kva.example",
