@@ -37,6 +37,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/idna"
 )
 
 var (
@@ -193,7 +194,7 @@ func WithHeadersForDomain(domain string, headers map[string]string) RenderingOpt
 			hostname = u.Hostname()
 		}
 		hostname = normalizeHostname(hostname)
-		if hostname == "" || strings.HasPrefix(hostname, ".") || strings.Contains(hostname, "*") {
+		if hostname == "" {
 			return cfg, fmt.Errorf("%w: domain must be a hostname or IP address", ErrInvalidBrowserOption)
 		}
 
@@ -206,11 +207,29 @@ func WithHeadersForDomain(domain string, headers map[string]string) RenderingOpt
 	}
 }
 
+// Use the non-strict, non-transitional IDNA mapping used for browser URLs.
+var browserHostnameProfile = idna.New(
+	idna.MapForLookup(),
+	idna.Transitional(false),
+	idna.StrictDomainName(false),
+	idna.CheckHyphens(false),
+	idna.BidiRule(),
+)
+
+// normalizeHostname returns the comparison form of a hostname or an empty string if invalid.
 func normalizeHostname(hostname string) string {
 	if ip, err := netip.ParseAddr(hostname); err == nil {
 		return ip.String()
 	}
-	return strings.ToLower(strings.TrimSuffix(hostname, "."))
+	ascii, err := browserHostnameProfile.ToASCII(hostname)
+	// Validate after mapping because Unicode characters can become URL delimiters.
+	if err != nil || strings.HasPrefix(ascii, ".") || strings.ContainsAny(ascii, `#%*/:<>?@[\]^|`) {
+		return ""
+	}
+	if strings.ContainsFunc(ascii, func(r rune) bool { return r <= ' ' || r == '\x7f' }) {
+		return ""
+	}
+	return strings.TrimSuffix(ascii, ".")
 }
 
 // WithViewport sets the view of the browser: this is the size used by the actual webpage, not the browser window.
@@ -655,7 +674,11 @@ type httpOrigin struct {
 
 func parseHTTPOrigin(rawURL string) httpOrigin {
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return httpOrigin{}
+	}
+	hostname := normalizeHostname(u.Hostname())
+	if hostname == "" {
 		return httpOrigin{}
 	}
 
@@ -669,7 +692,7 @@ func parseHTTPOrigin(rawURL string) httpOrigin {
 			return httpOrigin{}
 		}
 	}
-	return httpOrigin{hostname: normalizeHostname(u.Hostname()), scheme: u.Scheme, port: port}
+	return httpOrigin{hostname: hostname, scheme: u.Scheme, port: port}
 }
 
 func continuedRequestHeaders(request *network.Request, forwarded config.DomainHeaders, renderOrigin httpOrigin) []*fetch.HeaderEntry {

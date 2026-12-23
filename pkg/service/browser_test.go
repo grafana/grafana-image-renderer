@@ -33,6 +33,22 @@ func TestForwardedHeadersRequireMatchingHostnameSchemeAndPort(t *testing.T) {
 			renderURL: "http://[2001:0db8::1]:3000/dashboard", requestURL: "http://[2001:db8::1]:3000/panel", wantForwarded: true,
 		},
 		{
+			name: "Unicode domain matches ASCII request hostname", domain: "BÜCHER.Example。",
+			renderURL: "https://bücher.example/dashboard", requestURL: "https://xn--bcher-kva.example/panel", wantForwarded: true,
+		},
+		{
+			name: "ASCII domain matches Unicode request hostname", domain: "test_host.xn--bcher-kva.example",
+			renderURL: "https://test_host.xn--bcher-kva.example/dashboard", requestURL: "https://test_host.bücher.example/panel", wantForwarded: true,
+		},
+		{
+			name: "Unicode domain uses non-transitional mapping", domain: "faß.example",
+			renderURL: "https://faß.example/dashboard", requestURL: "https://fass.example/panel",
+		},
+		{
+			name: "equivalent internationalized hostnames on different ports", domain: "bücher.example",
+			renderURL: "https://bücher.example/dashboard", requestURL: "https://xn--bcher-kva.example:8443/panel",
+		},
+		{
 			name: "implicit HTTPS port in render URL", domain: "grafana.example",
 			renderURL: "https://grafana.example/dashboard", requestURL: "https://grafana.example:443/panel", wantForwarded: true,
 		},
@@ -64,6 +80,10 @@ func TestForwardedHeadersRequireMatchingHostnameSchemeAndPort(t *testing.T) {
 			name: "render URL without HTTP origin", domain: "grafana.example",
 			renderURL: "http:dashboard", requestURL: "http://grafana.example/panel",
 		},
+		{
+			name: "render URL with invalid internationalized hostname", domain: "grafana.example",
+			renderURL: "https://bad\u200d.example/dashboard", requestURL: "https://grafana.example/panel",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -87,9 +107,9 @@ func TestForwardedHeadersRequireMatchingHostnameSchemeAndPort(t *testing.T) {
 func TestWithHeadersForDomainRejectsInvalidDomain(t *testing.T) {
 	t.Parallel()
 
-	for _, domain := range []string{"", "https://grafana.example", "grafana.example/panel", "user@grafana.example", "*.grafana.example"} {
+	for _, domain := range []string{"", "https://grafana.example", "grafana.example/panel", "user@grafana.example", "*.grafana.example", "bad\u200d.example", "bad／host.example"} {
 		_, err := WithHeadersForDomain(domain, map[string]string{"X-Test-Header": "forwarded"})(config.BrowserConfig{})
-		require.ErrorIs(t, err, ErrInvalidBrowserOption, "domain %q", domain)
+		assert.ErrorIs(t, err, ErrInvalidBrowserOption, "domain %q", domain)
 	}
 }
 
