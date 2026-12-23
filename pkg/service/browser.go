@@ -377,7 +377,14 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 	if url == "" {
 		return nil, "", fmt.Errorf("url must not be empty")
 	}
-	cfg, err := applyRenderingOptions(s.cfg.DeepClone(), optionFuncs)
+	var options []RenderingOption
+	if renderKey != "" && domain != "" {
+		options = append(options, WithCookie("renderKey", renderKey, domain))
+	}
+	if acceptLanguage != "" {
+		options = append(options, WithHeader("Accept-Language", acceptLanguage))
+	}
+	cfg, err := applyRenderingOptions(s.cfg.DeepClone(), append(options, optionFuncs...))
 	if err != nil {
 		return nil, "", err
 	}
@@ -403,20 +410,9 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 	}
 	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer cancelAllocator()
-	var cookies []*network.SetCookieParams
-	if renderKey != "" && domain != "" {
-		cookies = []*network.SetCookieParams{{Name: "renderKey", Value: renderKey, Domain: domain}}
-	}
-	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cookies, cfg.ForwardedHeaders.Values))
+	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cfg.Cookies, cfg.ForwardedHeaders.Values))
 	defer cancelBrowser()
 	span.AddEvent("browser allocated")
-
-	var headers network.Headers
-	if acceptLanguage != "" {
-		headers = network.Headers{
-			"Accept-Language": acceptLanguage,
-		}
-	}
 
 	s.handleNetworkEvents(browserCtx, url, cfg.ForwardedHeaders)
 
@@ -428,8 +424,8 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 		actions = append(actions, observingAction("fetch.Enable", fetch.Enable()))
 	}
 	actions = append(actions,
-		observingAction("setHeaders", setHeaders(browserCtx, headers)),
-		observingAction("setCookies", setCookies(cookies)),
+		observingAction("setHeaders", setHeaders(browserCtx, cfg.Headers)),
+		observingAction("setCookies", setCookies(cfg.Cookies)),
 		observingAction("SetDownloadBehavior", browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorAllow).WithDownloadPath(chromiumDownloadDir)),
 		observingAction("Navigate", chromedp.Navigate(url)),
 	)
@@ -709,22 +705,26 @@ func browserLoggers(ctx context.Context, log *slog.Logger, cookies []*network.Se
 func browserLogRedactor(cookies []*network.SetCookieParams, forwardedHeaders map[string]string) *strings.Replacer {
 	secrets := slices.Collect(maps.Values(forwardedHeaders))
 	for _, cookie := range cookies {
-		if cookie != nil && cookie.Name == "renderKey" {
+		if cookie != nil {
 			secrets = append(secrets, cookie.Value)
 		}
 	}
-	// Redact longer values first when one secret is a prefix of another.
-	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
-	var replacements []string
+	patterns := make([]string, 0, len(secrets))
 	for _, secret := range secrets {
 		if secret == "" {
 			continue
 		}
-		replacements = append(replacements, secret, "[REDACTED]")
+		patterns = append(patterns, secret)
 		quoted, _ := jsontext.AppendQuote(nil, secret) // Like CDP, keep the replacement for invalid UTF-8.
 		if escaped := string(quoted[1 : len(quoted)-1]); escaped != secret {
-			replacements = append(replacements, escaped, "[REDACTED]")
+			patterns = append(patterns, escaped)
 		}
+	}
+	// A shorter raw or escaped pattern must not consume a longer pattern's prefix.
+	slices.SortFunc(patterns, func(a, b string) int { return len(b) - len(a) })
+	replacements := make([]string, 0, 2*len(patterns))
+	for _, pattern := range patterns {
+		replacements = append(replacements, pattern, "[REDACTED]")
 	}
 	return strings.NewReplacer(replacements...)
 }

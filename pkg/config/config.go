@@ -488,6 +488,7 @@ type RequestConfig struct {
 
 func (c BrowserConfig) DeepClone() BrowserConfig {
 	cpy := c
+	cpy.Cookies = slices.Clone(c.Cookies)
 	for i, cookie := range c.Cookies {
 		cloned := *cookie
 		cpy.Cookies[i] = &cloned

@@ -19,11 +19,24 @@ import (
 	"github.com/urfave/cli/v3"
 )
 
-func TestRenderForwardedHeaders(t *testing.T) {
+func browserConfigForRenderTest(t *testing.T) config.BrowserConfig {
+	t.Helper()
+
 	chrome := os.Getenv("RENDERER_TEST_BROWSER")
 	if chrome == "" {
 		t.Skip("set RENDERER_TEST_BROWSER to run with Chromium")
 	}
+	return config.BrowserConfig{
+		Path:     chrome,
+		TimeZone: time.UTC,
+		DefaultRequestConfig: config.RequestConfig{
+			MinWidth: 400, MinHeight: 200, PageScaleFactor: 1,
+		},
+	}
+}
+
+func TestRenderForwardedHeaders(t *testing.T) {
+	browserConfig := browserConfigForRenderTest(t)
 
 	for _, tc := range []struct {
 		name, endpoint, forwardHeaders, domain string
@@ -86,13 +99,7 @@ func TestRenderForwardedHeaders(t *testing.T) {
 
 			rateLimit := config.RateLimitConfig{Disabled: true, TrackerInterval: time.Second, TrackerDecay: 1}
 			processes := service.NewProcessStatService(rateLimit)
-			browser := service.NewBrowserService(config.BrowserConfig{
-				Path:     chrome,
-				TimeZone: time.UTC,
-				DefaultRequestConfig: config.RequestConfig{
-					MinWidth: 400, MinHeight: 200, PageScaleFactor: 1,
-				},
-			}, processes)
+			browser := service.NewBrowserService(browserConfig, processes)
 			serverConfig := config.ServerConfig{AuthTokens: []string{"renderer-secret"}}
 			handler, err := NewHandler(prometheus.NewRegistry(), serverConfig, apiConfig, rateLimit, processes, browser, service.NewVersionService())
 			require.NoError(t, err)
@@ -130,4 +137,34 @@ func TestRenderForwardedHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderCSVAppliesBrowserOptions(t *testing.T) {
+	browserConfig := browserConfigForRenderTest(t)
+	processes := service.NewProcessStatService(config.RateLimitConfig{TrackerInterval: time.Second, TrackerDecay: 1})
+	browser := service.NewBrowserService(browserConfig, processes)
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		rows := strings.Join([]string{r.Header.Get("Accept-Language"), r.Header.Get("X-Test-Header"), r.Header.Get("Cookie")}, "\n")
+		_, _ = fmt.Fprintf(w, `<body><script>
+			const link = document.createElement('a');
+			link.href = %q;
+			link.download = 'options.csv';
+			link.click();
+		</script></body>`, "data:text/csv,"+url.PathEscape(rows))
+	}))
+	defer target.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	contents, _, err := browser.RenderCSV(ctx, target.URL, "legacy-cookie", "127.0.0.1", "fr",
+		service.WithHeader("X-Test-Header", "configured-header"),
+		service.WithCookie("testCookie", "configured-cookie", "127.0.0.1"),
+	)
+	require.NoError(t, err)
+	require.Contains(t, string(contents), "fr\n")
+	require.Contains(t, string(contents), "renderKey=legacy-cookie")
+	require.Contains(t, string(contents), "configured-header")
+	require.Contains(t, string(contents), "testCookie=configured-cookie")
 }

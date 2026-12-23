@@ -7,12 +7,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 )
+
+func TestBrowserConfigDeepCloneCopiesCookies(t *testing.T) {
+	t.Parallel()
+
+	cookie := network.SetCookie("testCookie", "original")
+	config := BrowserConfig{Cookies: []*network.SetCookieParams{cookie}}
+	clone := config.DeepClone()
+	clone.Cookies[0].Value = "updated"
+
+	require.Same(t, cookie, config.Cookies[0])
+	require.Equal(t, "original", config.Cookies[0].Value)
+}
 
 func noopSpan() trace.Span {
 	tracer := noop.NewTracerProvider().Tracer("")
