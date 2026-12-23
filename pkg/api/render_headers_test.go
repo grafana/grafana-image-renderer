@@ -14,9 +14,13 @@ import (
 
 	"github.com/grafana/grafana-image-renderer/pkg/config"
 	"github.com/grafana/grafana-image-renderer/pkg/service"
+	"github.com/grafana/grafana-image-renderer/pkg/traces"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func browserConfigForRenderTest(t *testing.T) config.BrowserConfig {
@@ -38,12 +42,21 @@ func browserConfigForRenderTest(t *testing.T) config.BrowserConfig {
 func TestRenderForwardedHeaders(t *testing.T) {
 	browserConfig := browserConfigForRenderTest(t)
 
+	previousPropagator := otel.GetTextMapPropagator()
+	// Keep OpenTelemetry's default propagator a no-op if it delegates to the first replacement.
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otel.SetTextMapPropagator(previousPropagator) })
+	provider := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	ctx := traces.WithTracerProvider(t.Context(), provider)
+
 	for _, tc := range []struct {
 		name, endpoint, forwardHeaders, domain string
 		wantForwarding                         bool
 	}{
-		{name: "PNG", endpoint: "/render", forwardHeaders: "X-Test-Header,x-test-context", domain: "127.0.0.1", wantForwarding: true},
-		{name: "CSV", endpoint: "/render/csv", forwardHeaders: "X-Test-Header,x-test-context", domain: "127.0.0.1", wantForwarding: true},
+		{name: "PNG", endpoint: "/render", forwardHeaders: "X-Test-Header,x-test-context,tracestate", domain: "127.0.0.1", wantForwarding: true},
+		{name: "CSV", endpoint: "/render/csv", forwardHeaders: "X-Test-Header,x-test-context,tracestate", domain: "127.0.0.1", wantForwarding: true},
 		{name: "unset configuration", endpoint: "/render", domain: "127.0.0.1"},
 		{name: "missing domain", endpoint: "/render/csv", forwardHeaders: "X-Test-Header,x-test-context"},
 	} {
@@ -108,11 +121,16 @@ func TestRenderForwardedHeaders(t *testing.T) {
 			if tc.endpoint == "/render" {
 				query.Set("encoding", "png")
 			}
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.endpoint+"?"+query.Encode(), nil)
+			request := httptest.NewRequestWithContext(ctx, http.MethodGet, tc.endpoint+"?"+query.Encode(), nil)
 			request.Header.Set("X-Auth-Token", "renderer-secret")
 			request.Header.Set("X-Test-Header", "test-header-value")
 			request.Header.Set("X-Test-Context", "test-context")
 			request.Header.Set("X-Unconfigured", "unconfigured")
+			const traceState = "vendor=synthetic-tenant"
+			if tc.wantForwarding {
+				request.Header.Set("Traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
+				request.Header.Set("Tracestate", traceState)
+			}
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
@@ -128,9 +146,14 @@ func TestRenderForwardedHeaders(t *testing.T) {
 				if tc.wantForwarding && (path == "/page" || path == "/same" || path == "/redirect") {
 					require.Equal(t, "test-header-value", headers.Get("X-Test-Header"), path)
 					require.Equal(t, "test-context", headers.Get("X-Test-Context"), path)
+					require.Equal(t, traceState, headers.Get("Tracestate"), path)
 				} else {
 					require.Empty(t, headers.Get("X-Test-Header"), path)
 					require.Empty(t, headers.Get("X-Test-Context"), path)
+					require.Empty(t, headers.Get("Tracestate"), path)
+				}
+				if tc.wantForwarding {
+					require.Contains(t, headers.Get("Traceparent"), "0123456789abcdef0123456789abcdef", path)
 				}
 				require.Empty(t, headers.Get("X-Unconfigured"), path)
 				require.Empty(t, headers.Get("X-Auth-Token"), path)

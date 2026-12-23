@@ -23,6 +23,18 @@ func TestBrowserLogRedactorMatchesLongestEscapedPattern(t *testing.T) {
 	require.Equal(t, "[REDACTED]", redactor.Replace(escapedQuotes+"end"))
 }
 
+func TestBrowserLogRedactorMergesOverlappingMatches(t *testing.T) {
+	t.Parallel()
+
+	redactor := browserLogRedactor(nil, map[string]string{
+		"X-Test-Header": `"Bearer`,
+		"Authorization": "Bearer synthetic-token",
+	})
+	frame := `{"value":"Bearer synthetic-token","name":"Authorization"}`
+
+	require.Equal(t, `{"value":[REDACTED]","name":"Authorization"}`, redactor.Replace(frame))
+}
+
 func TestBrowserLogCallbackRedactsCredentials(t *testing.T) {
 	t.Parallel()
 

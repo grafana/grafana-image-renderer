@@ -588,8 +588,14 @@ func (s *BrowserService) handleNetworkEvents(browserCtx context.Context, renderU
 		switch e := ev.(type) {
 		case *fetch.EventRequestPaused:
 			go func() {
-				if sc := trace.SpanFromContext(browserCtx); sc != nil && sc.IsRecording() {
-					otel.GetTextMapPropagator().Inject(browserCtx, networkHeadersCarrier(e.Request.Headers))
+				if trace.SpanFromContext(browserCtx).IsRecording() {
+					if e.Request.Headers == nil {
+						e.Request.Headers = make(network.Headers)
+					}
+					otel.GetTextMapPropagator().Inject(browserCtx, networkHeadersCarrier{
+						headers:       e.Request.Headers,
+						scopedHeaders: forwardedHeaders.Values,
+					})
 				}
 
 				hdrs := continuedRequestHeaders(e.Request, forwardedHeaders, renderOrigin)
@@ -726,34 +732,56 @@ func browserLoggers(ctx context.Context, log *slog.Logger, cookies []*network.Se
 	)
 }
 
-func browserLogRedactor(cookies []*network.SetCookieParams, forwardedHeaders map[string]string) *strings.Replacer {
+type logRedactor map[byte][]string
+
+func browserLogRedactor(cookies []*network.SetCookieParams, forwardedHeaders map[string]string) logRedactor {
 	secrets := slices.Collect(maps.Values(forwardedHeaders))
 	for _, cookie := range cookies {
 		if cookie != nil {
 			secrets = append(secrets, cookie.Value)
 		}
 	}
-	patterns := make([]string, 0, len(secrets))
+	patterns := make(logRedactor)
 	for _, secret := range secrets {
 		if secret == "" {
 			continue
 		}
-		patterns = append(patterns, secret)
+		patterns[secret[0]] = append(patterns[secret[0]], secret)
 		quoted, _ := jsontext.AppendQuote(nil, secret) // Like CDP, keep the replacement for invalid UTF-8.
 		if escaped := string(quoted[1 : len(quoted)-1]); escaped != secret {
-			patterns = append(patterns, escaped)
+			patterns[escaped[0]] = append(patterns[escaped[0]], escaped)
 		}
 	}
-	// A shorter raw or escaped pattern must not consume a longer pattern's prefix.
-	slices.SortFunc(patterns, func(a, b string) int { return len(b) - len(a) })
-	replacements := make([]string, 0, 2*len(patterns))
-	for _, pattern := range patterns {
-		replacements = append(replacements, pattern, "[REDACTED]")
-	}
-	return strings.NewReplacer(replacements...)
+	return patterns
 }
 
-func browserLogCallback(ctx context.Context, log *slog.Logger, level slog.Level, message string, redactor *strings.Replacer) func(string, ...any) {
+func (r logRedactor) Replace(text string) string {
+	if len(r) == 0 {
+		return text
+	}
+	var redacted strings.Builder
+	end := 0
+	// Check starts inside existing matches too, so overlapping secrets are redacted together.
+	for i := 0; i < len(text); i++ {
+		for _, pattern := range r[text[i]] {
+			if i+len(pattern) <= end || !strings.HasPrefix(text[i:], pattern) {
+				continue
+			}
+			if i >= end {
+				redacted.WriteString(text[end:i])
+				redacted.WriteString("[REDACTED]")
+			}
+			end = i + len(pattern)
+		}
+	}
+	if end == 0 {
+		return text
+	}
+	redacted.WriteString(text[end:])
+	return redacted.String()
+}
+
+func browserLogCallback(ctx context.Context, log *slog.Logger, level slog.Level, message string, redactor logRedactor) func(string, ...any) {
 	return func(format string, args ...any) {
 		if !log.Enabled(ctx, level) {
 			return
@@ -1467,13 +1495,13 @@ func shouldTrackReadinessNetworkRequest(e *network.EventRequestWillBeSent) bool 
 	return strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://")
 }
 
-type networkHeadersCarrier network.Headers
+type networkHeadersCarrier struct {
+	headers       network.Headers
+	scopedHeaders map[string]string
+}
 
 func (c networkHeadersCarrier) Get(key string) string {
-	if len(c) == 0 { // nil-check
-		return ""
-	}
-	v, ok := c[key]
+	v, ok := c.headers[key]
 	if !ok {
 		return ""
 	}
@@ -1484,11 +1512,14 @@ func (c networkHeadersCarrier) Get(key string) string {
 }
 
 func (c networkHeadersCarrier) Set(key string, value string) {
-	c[key] = value
+	// Domain-scoped headers are applied separately after checking the destination.
+	if _, scoped := c.scopedHeaders[http.CanonicalHeaderKey(key)]; !scoped {
+		c.headers[key] = value
+	}
 }
 
 func (c networkHeadersCarrier) Keys() []string {
-	return slices.Collect(maps.Keys(c))
+	return slices.Collect(maps.Keys(c.headers))
 }
 
 type atomicTime struct {
