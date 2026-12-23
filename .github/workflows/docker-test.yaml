@@ -76,7 +76,8 @@ jobs:
           sudo sysctl kernel.unprivileged_userns_clone=1
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: go test ./tests/acceptance/...
-        run: go test ./tests/acceptance/... -count=1
+        # Limit simultaneous Grafana container startups while investigating SQLite lock failures.
+        run: go test ./tests/acceptance/... -count=1 ${{ matrix.runs-on == 'ubuntu-arm64-xlarge' && '-parallel=2' || '' }}
         env:
           TERM: linux
           IMAGE: image-renderer
