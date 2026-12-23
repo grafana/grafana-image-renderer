@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runs-on: [ubuntu-x64-large, ubuntu-arm64-large]
+        runs-on: [ubuntu-x64-xlarge, ubuntu-arm64-xlarge]
 
     name: acceptance tests (${{ matrix.runs-on }})
     runs-on: ${{ matrix.runs-on }}
@@ -77,7 +77,7 @@ jobs:
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: go test ./tests/acceptance/...
         # Limit simultaneous Grafana container startups while investigating SQLite lock failures.
-        run: go test ./tests/acceptance/... -count=1 -parallel=2
+        run: go test ./tests/acceptance/... -count=1 -parallel=4
         env:
           TERM: linux
           IMAGE: image-renderer
