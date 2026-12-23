@@ -90,8 +90,10 @@ var (
 )
 
 type BrowserService struct {
-	cfg       config.BrowserConfig
-	processes *ProcessStatService
+	cfg         config.BrowserConfig
+	processes   *ProcessStatService
+	destination origin
+	forwarded   map[string]string
 
 	// log is the base logger for the service.
 	log *slog.Logger
@@ -367,7 +369,10 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 	}
 	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer cancelAllocator()
-	cookies := []*network.SetCookieParams{{Name: "renderKey", Value: renderKey, Domain: domain}}
+	var cookies []*network.SetCookieParams
+	if renderKey != "" && domain != "" {
+		cookies = []*network.SetCookieParams{{Name: "renderKey", Value: renderKey, Domain: domain}}
+	}
 	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cookies))
 	defer cancelBrowser()
 	span.AddEvent("browser allocated")
@@ -387,8 +392,11 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 		observingAction("setHeaders", setHeaders(browserCtx, headers)),
 		observingAction("setCookies", setCookies(cookies)),
 		observingAction("SetDownloadBehavior", browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorAllow).WithDownloadPath(chromiumDownloadDir)),
-		observingAction("Navigate", chromedp.Navigate(url)),
 	}
+	if len(s.forwarded) > 0 {
+		actions = append(actions, observingAction("fetch.Enable", fetch.Enable()))
+	}
+	actions = append(actions, observingAction("Navigate", chromedp.Navigate(url)))
 	MetricBrowserInstancesActive.Inc()
 	defer MetricBrowserInstancesActive.Dec()
 	if err := chromedp.Run(browserCtx, actions...); err != nil {
@@ -516,6 +524,7 @@ func (s *BrowserService) handleNetworkEvents(browserCtx context.Context) {
 					otel.GetTextMapPropagator().Inject(browserCtx, networkHeadersCarrier(e.Request.Headers))
 				}
 
+				s.forwardHeaders(e.Request.URL, e.Request.Headers)
 				hdrs := make([]*fetch.HeaderEntry, 0, len(e.Request.Headers))
 				for k, v := range e.Request.Headers {
 					hdrs = append(hdrs, &fetch.HeaderEntry{Name: k, Value: fmt.Sprintf("%v", v)})

@@ -407,6 +407,9 @@ type BrowserConfig struct {
 	// Cookies are injected into the browser for every request.
 	// The browser will only send cookies to the domains they are valid for, in the situations they are valid to share.
 	Cookies []*network.SetCookieParams // DeepClone: values can't just be copied
+	// ForwardHeaders lists incoming header names eligible for same-origin forwarding.
+	ForwardHeaders []string
+
 	// Headers are set on every request the browser makes, not only to a specific domain.
 	// This is useful to pass around trace IDs and similar, but should be avoided for sensitive data (e.g. authentication).
 	Headers network.Headers // DeepClone: can't just be copied (is a map)
@@ -477,6 +480,7 @@ func (c BrowserConfig) DeepClone() BrowserConfig {
 		cloned := *cookie
 		cpy.Cookies[i] = &cloned
 	}
+	cpy.ForwardHeaders = slices.Clone(c.ForwardHeaders)
 	cpy.Headers = network.Headers(maps.Clone(c.Headers))
 	cpy.RequestConfigOverrides = slices.Clone(c.RequestConfigOverrides)
 	return cpy
@@ -565,6 +569,11 @@ func BrowserFlags() []cli.Flag {
 			Usage:   "The timezone for the browser to use, e.g. 'America/New_York'. [config: browser.timezone]",
 			Value:   "Etc/UTC",
 			Sources: FromConfig("browser.timezone", "BROWSER_TIMEZONE", "TZ" /* standard practice in containers */),
+		},
+		&cli.StringSliceFlag{
+			Name:    "browser.forward-header",
+			Usage:   "Forward a single-valued incoming header by name to the render URL's origin only when domain matches its hostname. Disabled by default. May be repeated. [config: browser.forward-header]",
+			Sources: FromConfig("browser.forward-header", "BROWSER_FORWARD_HEADER"),
 		},
 		&cli.StringSliceFlag{
 			Name:    "browser.header",
@@ -836,6 +845,7 @@ func BrowserConfigFromCommand(c *cli.Command) (BrowserConfig, error) {
 		UserAgent:        c.String("browser.user-agent"),
 		TimeZone:         timeZone,
 		Cookies:          nil,
+		ForwardHeaders:   c.StringSlice("browser.forward-header"),
 		Headers:          headers,
 
 		DefaultRequestConfig:   defaultRequestConfig,

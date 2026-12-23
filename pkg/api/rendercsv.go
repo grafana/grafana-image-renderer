@@ -74,7 +74,7 @@ func HandleGetRenderCSV(browser *service.BrowserService) http.Handler {
 			attribute.String("renderKeyDomain", domain))
 
 		start := time.Now()
-		contents, fileName, err := browser.RenderCSV(ctx, url, renderKey, domain, acceptLanguage)
+		contents, fileName, err := browser.WithForwardedHeaders(url, domain, r.Header).RenderCSV(ctx, url, renderKey, domain, acceptLanguage)
 		if err != nil {
 			MetricRenderCSVDuration.WithLabelValues("error").Observe(time.Since(start).Seconds())
 			span.SetStatus(codes.Error, "csv rendering failed")

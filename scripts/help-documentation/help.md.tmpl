@@ -42,6 +42,26 @@ server:
     - "b"
 ```
 
+## Forward request headers
+
+By default, the renderer doesn't forward custom request headers.
+Repeat `--browser.forward-header` for each header name, or list the names in YAML:
+
+```yaml
+browser:
+  forward-header:
+    - X-Example
+    - X-Request-Context
+```
+
+For `/render` and `/render/csv`, set the `domain` query parameter to the exact hostname of the render URL, without a scheme or port.
+For example, use `domain=reports.example.com` with `url=https://reports.example.com:8443/dashboard`.
+Only requests with the same scheme, hostname, and effective port receive the configured values, including after redirects.
+The renderer skips missing, empty, or repeated header values and suppresses browser protocol logs when forwarding headers.
+
+Only allow trusted callers to choose `url` and `domain`. A caller who controls both can choose the destination.
+Use HTTPS for credentials and avoid setting the same headers with `--browser.header`, which sends static values to every destination.
+
 ## List of flags
 
 The following is a complete list of all flags that are currently supported in the latest release.

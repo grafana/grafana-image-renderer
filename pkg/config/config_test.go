@@ -877,3 +877,11 @@ func TestParseOverrideFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowserForwardHeader(t *testing.T) {
+	cmd := &cli.Command{Flags: BrowserFlags()}
+	require.NoError(t, cmd.Run(t.Context(), []string{"renderer", "--browser.forward-header=X-First", "--browser.forward-header=X-Second"}))
+	cfg, err := BrowserConfigFromCommand(cmd)
+	require.NoError(t, err)
+	require.Equal(t, []string{"X-First", "X-Second"}, cfg.ForwardHeaders)
+}

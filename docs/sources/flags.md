@@ -42,6 +42,26 @@ server:
     - "b"
 ```
 
+## Forward request headers
+
+By default, the renderer doesn't forward custom request headers.
+Repeat `--browser.forward-header` for each header name, or list the names in YAML:
+
+```yaml
+browser:
+  forward-header:
+    - X-Example
+    - X-Request-Context
+```
+
+For `/render` and `/render/csv`, set the `domain` query parameter to the exact hostname of the render URL, without a scheme or port.
+For example, use `domain=reports.example.com` with `url=https://reports.example.com:8443/dashboard`.
+Only requests with the same scheme, hostname, and effective port receive the configured values, including after redirects.
+The renderer skips missing, empty, or repeated header values and suppresses browser protocol logs when forwarding headers.
+
+Only allow trusted callers to choose `url` and `domain`. A caller who controls both can choose the destination.
+Use HTTPS for credentials and avoid setting the same headers with `--browser.header`, which sends static values to every destination.
+
 ## List of flags
 
 The following is a complete list of all flags that are currently supported in the latest release.
@@ -56,6 +76,8 @@ This is a verbatim copy of the output of the `grafana-image-renderer server --he
     Flags to pass to the browser. These are syntaxed `--${flag}` or `--${flag}=${value}`. Note the required `--` prefix for each flag. [config: browser.flag]
 --browser.force-polling-mode [default: false] [${BROWSER_FORCE_POLLING_MODE}]
     Forces the renderer to poll for scenes' query running count variable to detect when rendering is done, rather than use an event-based approach even when that is available. [config: browser.force-polling-mode]
+--browser.forward-header=<string> [${BROWSER_FORWARD_HEADER}]
+    Forward a single-valued incoming header by name to the render URL's origin only when domain matches its hostname. Disabled by default. May be repeated. [config: browser.forward-header]
 --browser.gpu [default: false] [${BROWSER_GPU}]
     Enable GPU support in the browser. [config: browser.gpu]
 --browser.header=<string> / --browser.headers=<string> [${BROWSER_HEADER}]

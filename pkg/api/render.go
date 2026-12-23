@@ -232,7 +232,7 @@ func HandleGetRender(browser *service.BrowserService, apiConfig config.APIConfig
 		}
 
 		start := time.Now()
-		body, contentType, err := browser.Render(ctx, rawTargetURL, printer, options...)
+		body, contentType, err := browser.WithForwardedHeaders(rawTargetURL, domain, r.Header).Render(ctx, rawTargetURL, printer, options...)
 		mode := service.ReadinessModeFromContext(ctx)
 		if err != nil {
 			MetricRenderDuration.WithLabelValues("error", encoding, mode).Observe(time.Since(start).Seconds())
