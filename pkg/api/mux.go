@@ -48,7 +48,7 @@ func NewHandler(
 			middleware.TrustedURL(
 				limiter.Limit(
 					middleware.InFlightMetrics(
-						HandleGetRenderCSV(browser)))),
+						HandleGetRenderCSV(browser, apiConfig.ForwardHeaders...)))),
 			serverConfig.AuthTokens...))
 	mux.Handle("GET /render/version", HandleGetRenderVersion(versions))
 

@@ -129,6 +129,7 @@ func HandleGetRender(browser *service.BrowserService, apiConfig config.APIConfig
 		}
 		renderKey := r.URL.Query().Get("renderKey")
 		domain := r.URL.Query().Get("domain")
+		options = addForwardedHeaderOption(options, r, domain, apiConfig.ForwardHeaders)
 		if renderKey != "" && domain != "" {
 			options = append(options, service.WithCookie("renderKey", renderKey, domain))
 			span.AddEvent("added renderKey cookie", trace.WithAttributes(attribute.String("domain", domain)))
@@ -260,4 +261,22 @@ func HandleGetRender(browser *service.BrowserService, apiConfig config.APIConfig
 		// TODO(perf): we could stream the bytes through from the browser to the response...
 		_, _ = w.Write(body)
 	})
+}
+
+func addForwardedHeaderOption(options []service.RenderingOption, r *http.Request, domain string, names []string) []service.RenderingOption {
+	if domain == "" || len(names) == 0 {
+		return options
+	}
+
+	headers := make(map[string]string, len(names))
+	for _, name := range names {
+		name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+		if value := r.Header.Get(name); value != "" {
+			headers[name] = value
+		}
+	}
+	if len(headers) > 0 {
+		options = append(options, service.WithHeadersForDomain(domain, headers))
+	}
+	return options
 }

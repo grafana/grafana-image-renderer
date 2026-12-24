@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -14,10 +15,63 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 )
 
+func TestBrowserConfigDeepCloneCopiesCookies(t *testing.T) {
+	t.Parallel()
+
+	cookie := network.SetCookie("testCookie", "original")
+	config := BrowserConfig{Cookies: []*network.SetCookieParams{cookie}}
+	clone := config.DeepClone()
+	clone.Cookies[0].Value = "updated"
+
+	require.Same(t, cookie, config.Cookies[0])
+	require.Equal(t, "original", config.Cookies[0].Value)
+}
+
 func noopSpan() trace.Span {
 	tracer := noop.NewTracerProvider().Tracer("")
 	_, span := tracer.Start(context.Background(), "test")
 	return span
+}
+
+func TestForwardHeaderFlags(t *testing.T) {
+	t.Setenv("API_FORWARD_HEADERS", "")
+	require.NoError(t, os.Unsetenv("API_FORWARD_HEADERS"))
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		yaml string
+		want []string
+	}{
+		{name: "unconfigured"},
+		{
+			name: "repeatable CLI flag",
+			args: []string{"--api.forward-header=X-Example,X-Second", "--api.forward-header=X-Third"},
+			want: []string{"X-Example", "X-Second", "X-Third"},
+		},
+		{
+			name: "YAML list",
+			yaml: "api:\n  forward-header:\n    - X-Example\n    - X-Second\n",
+			want: []string{"X-Example", "X-Second"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if tc.yaml != "" {
+				require.NoError(t, os.WriteFile("config.yaml", []byte(tc.yaml), 0o600))
+			}
+			cmd := &cli.Command{
+				Flags: APIFlags(),
+				Action: func(_ context.Context, c *cli.Command) error {
+					cfg, err := APIConfigFromCommand(c)
+					require.NoError(t, err)
+					require.ElementsMatch(t, tc.want, cfg.ForwardHeaders)
+					return nil
+				},
+			}
+			require.NoError(t, cmd.Run(t.Context(), append([]string{"renderer"}, tc.args...)))
+		})
+	}
 }
 
 func TestBrowserFlagsFromConfigFile(t *testing.T) {

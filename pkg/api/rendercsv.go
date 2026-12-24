@@ -29,7 +29,7 @@ var (
 	}, []string{"result"})
 )
 
-func HandleGetRenderCSV(browser *service.BrowserService) http.Handler {
+func HandleGetRenderCSV(browser *service.BrowserService, forwardHeaders ...string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tracer := tracer(r.Context())
 		ctx, span := tracer.Start(r.Context(), "HandleGetRenderCSV")
@@ -68,13 +68,14 @@ func HandleGetRenderCSV(browser *service.BrowserService) http.Handler {
 		}
 		renderKey := r.URL.Query().Get("renderKey")
 		domain := r.URL.Query().Get("domain")
+		options := addForwardedHeaderOption(nil, r, domain, forwardHeaders)
 		acceptLanguage := r.Header.Get("Accept-Language") // if empty, we just don't set it
 		span.SetAttributes(
 			attribute.String("acceptLanguage", acceptLanguage),
 			attribute.String("renderKeyDomain", domain))
 
 		start := time.Now()
-		contents, fileName, err := browser.RenderCSV(ctx, url, renderKey, domain, acceptLanguage)
+		contents, fileName, err := browser.RenderCSV(ctx, url, renderKey, domain, acceptLanguage, options...)
 		if err != nil {
 			MetricRenderCSVDuration.WithLabelValues("error").Observe(time.Since(start).Seconds())
 			span.SetStatus(codes.Error, "csv rendering failed")
