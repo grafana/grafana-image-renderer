@@ -10,12 +10,12 @@ import (
 	"strings"
 
 	"github.com/grafana/grafana-image-renderer/pkg/config"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc/credentials"
@@ -144,10 +144,7 @@ func NewTracerProvider(ctx context.Context, cfg config.TracingConfig) (*sdktrace
 
 	res, err := resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(
-			semconv.SchemaURL,
-			semconv.ServiceName(cfg.ServiceName),
-		),
+		resource.NewSchemaless(attribute.String("service.name", cfg.ServiceName)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create resource for tracer: %w", err)
