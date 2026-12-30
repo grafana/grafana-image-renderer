@@ -5,16 +5,19 @@ import (
 	"context"
 	"encoding"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +37,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/idna"
 )
 
 var (
@@ -162,8 +166,7 @@ func WithCookie(name, value, domain string) RenderingOption {
 
 // WithHeader adds a new header sent in _all_ requests from this browser.
 //
-// You should be careful about using this for authentication or other sensitive information; prefer cookies.
-// If you do not use cookies, the user could embed a link to their own website somewhere, which means they'd get the auth tokens!
+// Use WithHeadersForDomain for authentication and other sensitive information.
 func WithHeader(name, value string) RenderingOption {
 	return func(cfg config.BrowserConfig) (config.BrowserConfig, error) {
 		if name == "" {
@@ -175,6 +178,59 @@ func WithHeader(name, value string) RenderingOption {
 		cfg.Headers[name] = value
 		return cfg, nil
 	}
+}
+
+// WithHeadersForDomain adds headers to HTTP(S) requests to the given hostname.
+// The scheme and port must match the render URL.
+func WithHeadersForDomain(domain string, headers map[string]string) RenderingOption {
+	domain = strings.TrimSpace(domain)
+	return func(cfg config.BrowserConfig) (config.BrowserConfig, error) {
+		hostname := domain
+		if _, err := netip.ParseAddr(domain); err != nil {
+			u, err := url.Parse("http://" + domain)
+			if err != nil || u.Host != domain {
+				return cfg, fmt.Errorf("%w: domain must be a hostname or IP address", ErrInvalidBrowserOption)
+			}
+			hostname = u.Hostname()
+		}
+		hostname = normalizeHostname(hostname)
+		if hostname == "" {
+			return cfg, fmt.Errorf("%w: domain must be a hostname or IP address", ErrInvalidBrowserOption)
+		}
+
+		values := make(map[string]string, len(headers))
+		for name, value := range headers {
+			values[http.CanonicalHeaderKey(name)] = value
+		}
+		cfg.ForwardedHeaders = config.DomainHeaders{Hostname: hostname, Values: values}
+		return cfg, nil
+	}
+}
+
+// Use the non-strict, non-transitional IDNA mapping used for browser URLs.
+var browserHostnameProfile = idna.New(
+	idna.MapForLookup(),
+	idna.Transitional(false),
+	idna.StrictDomainName(false),
+	idna.CheckHyphens(false),
+	idna.BidiRule(),
+)
+
+// normalizeHostname returns the comparison form of a hostname or an empty string if invalid.
+func normalizeHostname(hostname string) string {
+	if ip, err := netip.ParseAddr(hostname); err == nil {
+		return ip.String()
+	}
+	ascii, err := browserHostnameProfile.ToASCII(hostname)
+	// Validate after mapping because Unicode characters can become URL delimiters.
+	if err != nil || strings.HasPrefix(ascii, ".") || strings.ContainsAny(ascii, `#%*/:<>?@[\]^|`) {
+		return ""
+	}
+	if strings.ContainsFunc(ascii, func(r rune) bool { return r <= ' ' || r == '\x7f' }) {
+		return ""
+	}
+	// DNS search suffixes can apply to names without a trailing dot.
+	return ascii
 }
 
 // WithViewport sets the view of the browser: this is the size used by the actual webpage, not the browser window.
@@ -259,13 +315,9 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 		return nil, "text/plain", fmt.Errorf("url must not be empty")
 	}
 
-	cfg := s.cfg.DeepClone()
-	for _, f := range optionFuncs {
-		var err error
-		cfg, err = f(cfg)
-		if err != nil {
-			return nil, "text/plain", fmt.Errorf("failed to apply rendering option: %w", err)
-		}
+	cfg, err := applyRenderingOptions(s.cfg.DeepClone(), optionFuncs)
+	if err != nil {
+		return nil, "text/plain", err
 	}
 	span.AddEvent("options applied")
 
@@ -281,11 +333,11 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 	}
 	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer cancelAllocator()
-	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cfg.Cookies))
+	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cfg.Cookies, cfg.ForwardedHeaders.Values))
 	defer cancelBrowser()
 	span.AddEvent("browser allocated")
 
-	s.handleNetworkEvents(browserCtx)
+	s.handleNetworkEvents(browserCtx, url, cfg.ForwardedHeaders)
 
 	orientation := chromedp.EmulatePortrait
 
@@ -336,7 +388,7 @@ func (s *BrowserService) Render(ctx context.Context, url string, printer Printer
 // You may be thinking: what the hell are we doing? Why are we using a browser for this?
 // The CSV endpoint just returns HTML. The actual query is done by the browser, and then a script _in the webpage_ downloads it as a CSV file.
 // This SHOULD be replaced at some point, such that the Grafana server does all the work; this is just not acceptable behaviour...
-func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, acceptLanguage string) ([]byte, string, error) {
+func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, acceptLanguage string, optionFuncs ...RenderingOption) ([]byte, string, error) {
 	tracer := tracer(ctx)
 	ctx, span := tracer.Start(ctx, "BrowserService.RenderCSV")
 	defer span.End()
@@ -344,6 +396,17 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 
 	if url == "" {
 		return nil, "", fmt.Errorf("url must not be empty")
+	}
+	var options []RenderingOption
+	if renderKey != "" && domain != "" {
+		options = append(options, WithCookie("renderKey", renderKey, domain))
+	}
+	if acceptLanguage != "" {
+		options = append(options, WithHeader("Accept-Language", acceptLanguage))
+	}
+	cfg, err := applyRenderingOptions(s.cfg.DeepClone(), append(options, optionFuncs...))
+	if err != nil {
+		return nil, "", err
 	}
 
 	chromiumCwd, err := os.MkdirTemp("", "")
@@ -354,41 +417,38 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 
 	chromiumDownloadDir := filepath.Join(chromiumCwd, "_gir_downloads")
 	realDownloadDir := filepath.Join(chromiumCwd, "_gir_downloads")
-	if s.cfg.Namespaced {
+	if cfg.Namespaced {
 		chromiumDownloadDir = "/tmp/_gir_downloads"
 	}
 	if err := os.MkdirAll(realDownloadDir, 0o755); err != nil {
 		return nil, "", fmt.Errorf("failed to create download directory at %q: %w", realDownloadDir, err)
 	}
 
-	allocatorOptions, err := s.createAllocatorOptions(ctx, s.cfg, url, chromiumCwd)
+	allocatorOptions, err := s.createAllocatorOptions(ctx, cfg, url, chromiumCwd)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create allocator options: %w", err)
 	}
 	allocatorCtx, cancelAllocator := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer cancelAllocator()
-	cookies := []*network.SetCookieParams{{Name: "renderKey", Value: renderKey, Domain: domain}}
-	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cookies))
+	browserCtx, cancelBrowser := chromedp.NewContext(allocatorCtx, browserLoggers(ctx, s.log, cfg.Cookies, cfg.ForwardedHeaders.Values))
 	defer cancelBrowser()
 	span.AddEvent("browser allocated")
 
-	var headers network.Headers
-	if acceptLanguage != "" {
-		headers = network.Headers{
-			"Accept-Language": acceptLanguage,
-		}
-	}
-
-	s.handleNetworkEvents(browserCtx)
+	s.handleNetworkEvents(browserCtx, url, cfg.ForwardedHeaders)
 
 	actions := []chromedp.Action{
 		observingAction("trackProcess", trackProcess(browserCtx, s.processes)),
 		observingAction("network.Enable", network.Enable()),
-		observingAction("setHeaders", setHeaders(browserCtx, headers)),
-		observingAction("setCookies", setCookies(cookies)),
+	}
+	if len(cfg.ForwardedHeaders.Values) > 0 {
+		actions = append(actions, observingAction("fetch.Enable", fetch.Enable()))
+	}
+	actions = append(actions,
+		observingAction("setHeaders", setHeaders(browserCtx, cfg.Headers)),
+		observingAction("setCookies", setCookies(cfg.Cookies)),
 		observingAction("SetDownloadBehavior", browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorAllow).WithDownloadPath(chromiumDownloadDir)),
 		observingAction("Navigate", chromedp.Navigate(url)),
-	}
+	)
 	MetricBrowserInstancesActive.Inc()
 	defer MetricBrowserInstancesActive.Dec()
 	if err := chromedp.Run(browserCtx, actions...); err != nil {
@@ -434,6 +494,17 @@ func (s *BrowserService) RenderCSV(ctx context.Context, url, renderKey, domain, 
 
 	MetricBrowserRenderCSVDuration.Observe(time.Since(start).Seconds())
 	return fileContents, filepath.Base(filename), nil
+}
+
+func applyRenderingOptions(cfg config.BrowserConfig, options []RenderingOption) (config.BrowserConfig, error) {
+	for _, option := range options {
+		var err error
+		cfg, err = option(cfg)
+		if err != nil {
+			return config.BrowserConfig{}, fmt.Errorf("failed to apply rendering option: %w", err)
+		}
+	}
+	return cfg, nil
 }
 
 func (s *BrowserService) createAllocatorOptions(ctx context.Context, cfg config.BrowserConfig, url string, cwd string) ([]chromedp.ExecAllocatorOption, error) {
@@ -496,12 +567,17 @@ func (s *BrowserService) createAllocatorOptions(ctx context.Context, cfg config.
 	return opts, nil
 }
 
-func (s *BrowserService) handleNetworkEvents(browserCtx context.Context) {
+func (s *BrowserService) handleNetworkEvents(browserCtx context.Context, renderURL string, forwardedHeaders config.DomainHeaders) {
 	requests := make(map[network.RequestID]trace.Span)
 	requestsMutex := &sync.Mutex{}
 
 	requestMimes := make(map[network.RequestID]string)
 	requestMimesMutex := &sync.Mutex{}
+
+	var renderOrigin httpOrigin
+	if len(forwardedHeaders.Values) > 0 {
+		renderOrigin = parseHTTPOrigin(renderURL)
+	}
 
 	tracer := tracer(browserCtx)
 
@@ -512,21 +588,24 @@ func (s *BrowserService) handleNetworkEvents(browserCtx context.Context) {
 		switch e := ev.(type) {
 		case *fetch.EventRequestPaused:
 			go func() {
-				if sc := trace.SpanFromContext(browserCtx); sc != nil && sc.IsRecording() {
-					otel.GetTextMapPropagator().Inject(browserCtx, networkHeadersCarrier(e.Request.Headers))
+				if trace.SpanFromContext(browserCtx).IsRecording() {
+					if e.Request.Headers == nil {
+						e.Request.Headers = make(network.Headers)
+					}
+					otel.GetTextMapPropagator().Inject(browserCtx, networkHeadersCarrier{
+						headers:       e.Request.Headers,
+						scopedHeaders: forwardedHeaders.Values,
+					})
 				}
 
-				hdrs := make([]*fetch.HeaderEntry, 0, len(e.Request.Headers))
-				for k, v := range e.Request.Headers {
-					hdrs = append(hdrs, &fetch.HeaderEntry{Name: k, Value: fmt.Sprintf("%v", v)})
-				}
+				hdrs := continuedRequestHeaders(e.Request, forwardedHeaders, renderOrigin)
 
 				ctx, span := tracer.Start(browserCtx, "fetch.ContinueRequest",
 					trace.WithAttributes(
 						attribute.String("requestID", string(e.RequestID)),
 						attribute.String("url", e.Request.URL),
 						attribute.String("method", e.Request.Method),
-						attribute.Int("headers", len(e.Request.Headers)),
+						attribute.Int("headers", len(hdrs)),
 					))
 				defer span.End()
 				cdpCtx := chromedp.FromContext(browserCtx)
@@ -594,25 +673,120 @@ func (s *BrowserService) handleNetworkEvents(browserCtx context.Context) {
 	})
 }
 
-func browserLoggers(ctx context.Context, log *slog.Logger, cookies []*network.SetCookieParams) chromedp.ContextOption {
+type httpOrigin struct {
+	hostname string
+	scheme   string
+	port     uint64
+}
+
+func parseHTTPOrigin(rawURL string) httpOrigin {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return httpOrigin{}
+	}
+	hostname := normalizeHostname(u.Hostname())
+	if hostname == "" {
+		return httpOrigin{}
+	}
+
+	port := uint64(80)
+	if u.Scheme == "https" {
+		port = 443
+	}
+	if explicitPort := u.Port(); explicitPort != "" {
+		port, err = strconv.ParseUint(explicitPort, 10, 16)
+		if err != nil {
+			return httpOrigin{}
+		}
+	}
+	return httpOrigin{hostname: hostname, scheme: u.Scheme, port: port}
+}
+
+func continuedRequestHeaders(request *network.Request, forwarded config.DomainHeaders, renderOrigin httpOrigin) []*fetch.HeaderEntry {
+	var scoped map[string]string
+	if renderOrigin.scheme != "" && forwarded.Hostname != "" && len(forwarded.Values) > 0 {
+		// Chrome applies header overrides to this request only. Each redirect is checked again.
+		origin := parseHTTPOrigin(request.URL)
+		if origin.hostname == forwarded.Hostname && origin.scheme == renderOrigin.scheme && origin.port == renderOrigin.port {
+			scoped = forwarded.Values
+		}
+	}
+	headers := make([]*fetch.HeaderEntry, 0, len(request.Headers)+len(scoped))
+	for name, value := range request.Headers {
+		if _, replaced := scoped[http.CanonicalHeaderKey(name)]; !replaced {
+			headers = append(headers, &fetch.HeaderEntry{Name: name, Value: fmt.Sprint(value)})
+		}
+	}
+	for name, value := range scoped {
+		headers = append(headers, &fetch.HeaderEntry{Name: name, Value: value})
+	}
+	return headers
+}
+
+func browserLoggers(ctx context.Context, log *slog.Logger, cookies []*network.SetCookieParams, forwardedHeaders map[string]string) chromedp.ContextOption {
+	redactor := browserLogRedactor(cookies, forwardedHeaders)
 	return chromedp.WithBrowserOption(
-		chromedp.WithBrowserLogf(browserLogCallback(ctx, log, slog.LevelInfo, "browser called logf", cookies)),
-		chromedp.WithBrowserDebugf(browserLogCallback(ctx, log, slog.LevelDebug, "browser called debugf", cookies)),
-		chromedp.WithBrowserErrorf(browserLogCallback(ctx, log, slog.LevelError, "browser called errorf", cookies)),
+		chromedp.WithBrowserLogf(browserLogCallback(ctx, log, slog.LevelInfo, "browser called logf", redactor)),
+		chromedp.WithBrowserDebugf(browserLogCallback(ctx, log, slog.LevelDebug, "browser called debugf", redactor)),
+		chromedp.WithBrowserErrorf(browserLogCallback(ctx, log, slog.LevelError, "browser called errorf", redactor)),
 	)
 }
 
-func browserLogCallback(ctx context.Context, log *slog.Logger, level slog.Level, message string, cookies []*network.SetCookieParams) func(string, ...any) {
+type logRedactor map[byte][]string
+
+func browserLogRedactor(cookies []*network.SetCookieParams, forwardedHeaders map[string]string) logRedactor {
+	secrets := slices.Collect(maps.Values(forwardedHeaders))
+	for _, cookie := range cookies {
+		if cookie != nil {
+			secrets = append(secrets, cookie.Value)
+		}
+	}
+	patterns := make(logRedactor)
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		patterns[secret[0]] = append(patterns[secret[0]], secret)
+		quoted, _ := jsontext.AppendQuote(nil, secret) // Like CDP, keep the replacement for invalid UTF-8.
+		if escaped := string(quoted[1 : len(quoted)-1]); escaped != secret {
+			patterns[escaped[0]] = append(patterns[escaped[0]], escaped)
+		}
+	}
+	return patterns
+}
+
+func (r logRedactor) Replace(text string) string {
+	if len(r) == 0 {
+		return text
+	}
+	var redacted strings.Builder
+	end := 0
+	// Check starts inside existing matches too, so overlapping secrets are redacted together.
+	for i := 0; i < len(text); i++ {
+		for _, pattern := range r[text[i]] {
+			if i+len(pattern) <= end || !strings.HasPrefix(text[i:], pattern) {
+				continue
+			}
+			if i >= end {
+				redacted.WriteString(text[end:i])
+				redacted.WriteString("[REDACTED]")
+			}
+			end = i + len(pattern)
+		}
+	}
+	if end == 0 {
+		return text
+	}
+	redacted.WriteString(text[end:])
+	return redacted.String()
+}
+
+func browserLogCallback(ctx context.Context, log *slog.Logger, level slog.Level, message string, redactor logRedactor) func(string, ...any) {
 	return func(format string, args ...any) {
 		if !log.Enabled(ctx, level) {
 			return
 		}
-		text := fmt.Sprintf(format, args...)
-		for _, cookie := range cookies {
-			if cookie != nil && cookie.Name == "renderKey" && cookie.Value != "" {
-				text = strings.ReplaceAll(text, cookie.Value, "[REDACTED]")
-			}
-		}
+		text := redactor.Replace(fmt.Sprintf(format, args...))
 		log.Log(ctx, level, message, "message", text)
 	}
 }
@@ -1321,13 +1495,13 @@ func shouldTrackReadinessNetworkRequest(e *network.EventRequestWillBeSent) bool 
 	return strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://")
 }
 
-type networkHeadersCarrier network.Headers
+type networkHeadersCarrier struct {
+	headers       network.Headers
+	scopedHeaders map[string]string
+}
 
 func (c networkHeadersCarrier) Get(key string) string {
-	if len(c) == 0 { // nil-check
-		return ""
-	}
-	v, ok := c[key]
+	v, ok := c.headers[key]
 	if !ok {
 		return ""
 	}
@@ -1338,11 +1512,14 @@ func (c networkHeadersCarrier) Get(key string) string {
 }
 
 func (c networkHeadersCarrier) Set(key string, value string) {
-	c[key] = value
+	// Domain-scoped headers are applied separately after checking the destination.
+	if _, scoped := c.scopedHeaders[http.CanonicalHeaderKey(key)]; !scoped {
+		c.headers[key] = value
+	}
 }
 
 func (c networkHeadersCarrier) Keys() []string {
-	return slices.Collect(maps.Keys(c))
+	return slices.Collect(maps.Keys(c.headers))
 }
 
 type atomicTime struct {

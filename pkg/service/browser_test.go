@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/network"
 	"github.com/grafana/grafana-image-renderer/pkg/config"
 	"github.com/grafana/grafana-image-renderer/pkg/traces"
@@ -15,6 +16,106 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
+
+func TestForwardedHeadersRequireMatchingHostnameSchemeAndPort(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, domain, renderURL, requestURL string
+		wantForwarded                       bool
+	}{
+		{
+			name: "domain supplies hostname and render URL supplies port", domain: "Grafana.Example.:3000",
+			renderURL: "https://frontend.example:08443/dashboard", requestURL: "https://grafana.example.:8443/panel", wantForwarded: true,
+		},
+		{
+			name: "trailing dot changes hostname match", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "https://grafana.example./panel",
+		},
+		{
+			name: "equivalent IPv6 literals", domain: "2001:0db8::1",
+			renderURL: "http://[2001:0db8::1]:3000/dashboard", requestURL: "http://[2001:db8::1]:3000/panel", wantForwarded: true,
+		},
+		{
+			name: "Unicode domain matches ASCII request hostname with trailing dot", domain: "BÜCHER.Example。",
+			renderURL: "https://bücher.example./dashboard", requestURL: "https://xn--bcher-kva.example./panel", wantForwarded: true,
+		},
+		{
+			name: "ASCII domain matches Unicode request hostname", domain: "test_host.xn--bcher-kva.example",
+			renderURL: "https://test_host.xn--bcher-kva.example/dashboard", requestURL: "https://test_host.bücher.example/panel", wantForwarded: true,
+		},
+		{
+			name: "Unicode domain uses non-transitional mapping", domain: "faß.example",
+			renderURL: "https://faß.example/dashboard", requestURL: "https://fass.example/panel",
+		},
+		{
+			name: "equivalent internationalized hostnames on different ports", domain: "bücher.example",
+			renderURL: "https://bücher.example/dashboard", requestURL: "https://xn--bcher-kva.example:8443/panel",
+		},
+		{
+			name: "implicit HTTPS port in render URL", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "https://grafana.example:443/panel", wantForwarded: true,
+		},
+		{
+			name: "implicit HTTP port in browser request", domain: "grafana.example",
+			renderURL: "http://grafana.example:80/dashboard", requestURL: "http://grafana.example/panel", wantForwarded: true,
+		},
+		{
+			name: "different port on same host", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "https://grafana.example:8443/panel",
+		},
+		{
+			name: "different scheme on same host and port", domain: "grafana.example",
+			renderURL: "https://grafana.example:8443/dashboard", requestURL: "http://grafana.example:8443/panel",
+		},
+		{
+			name: "subdomain", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "https://assets.grafana.example/panel",
+		},
+		{
+			name: "suffix match", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "https://other-grafana.example/panel",
+		},
+		{
+			name: "non-HTTP scheme", domain: "grafana.example",
+			renderURL: "https://grafana.example/dashboard", requestURL: "wss://grafana.example/live",
+		},
+		{
+			name: "render URL without HTTP origin", domain: "grafana.example",
+			renderURL: "http:dashboard", requestURL: "http://grafana.example/panel",
+		},
+		{
+			name: "render URL with invalid internationalized hostname", domain: "grafana.example",
+			renderURL: "https://bad\u200d.example/dashboard", requestURL: "https://grafana.example/panel",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := WithHeadersForDomain(tc.domain, map[string]string{"X-Test-Header": "forwarded"})(config.BrowserConfig{})
+			require.NoError(t, err)
+			request := &network.Request{URL: tc.requestURL, Headers: network.Headers{
+				"x-test-header": "original",
+				"Accept":        "text/html",
+			}}
+			want := []*fetch.HeaderEntry{{Name: "Accept", Value: "text/html"}}
+			if tc.wantForwarded {
+				want = append(want, &fetch.HeaderEntry{Name: "X-Test-Header", Value: "forwarded"})
+			} else {
+				want = append(want, &fetch.HeaderEntry{Name: "x-test-header", Value: "original"})
+			}
+			require.ElementsMatch(t, want, continuedRequestHeaders(request, cfg.ForwardedHeaders, parseHTTPOrigin(tc.renderURL)))
+		})
+	}
+}
+
+func TestWithHeadersForDomainRejectsInvalidDomain(t *testing.T) {
+	t.Parallel()
+
+	for _, domain := range []string{"", "https://grafana.example", "grafana.example/panel", "user@grafana.example", "*.grafana.example", "bad\u200d.example", "bad／host.example"} {
+		_, err := WithHeadersForDomain(domain, map[string]string{"X-Test-Header": "forwarded"})(config.BrowserConfig{})
+		assert.ErrorIs(t, err, ErrInvalidBrowserOption, "domain %q", domain)
+	}
+}
 
 type recordingExecutor struct {
 	method string

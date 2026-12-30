@@ -42,6 +42,17 @@ jobs:
           BUILDKIT_STEP_LOG_MAX_SPEED: -1
         run: docker build . -t image-renderer
 
+      - name: Run Chromium integration tests
+        run: |
+          set -euo pipefail
+          test_binary="$(mktemp -d)/api.test"
+          CGO_ENABLED=0 go test -c -o "$test_binary" ./pkg/api
+          docker run --rm --network none --no-healthcheck \
+            --mount "type=bind,source=$test_binary,target=/tmp/api.test,readonly" \
+            --env RENDERER_TEST_BROWSER=/usr/bin/chromium \
+            --entrypoint /tmp/api.test image-renderer \
+            -test.run '^(TestRenderForwardedHeaders|TestRenderCSVAppliesBrowserOptions)$' -test.timeout 2m -test.v
+
       - name: Read license
         if: ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false) || (github.event_name == 'push' && github.repository == 'grafana/grafana-image-renderer'))
         id: license_secret
@@ -65,7 +76,8 @@ jobs:
           sudo sysctl kernel.unprivileged_userns_clone=1
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: go test ./tests/acceptance/...
-        run: go test ./tests/acceptance/... -count=1
+        # Limit simultaneous Grafana container startups while investigating SQLite lock failures.
+        run: go test ./tests/acceptance/... -count=1 -parallel=4
         env:
           TERM: linux
           IMAGE: image-renderer
